@@ -13,7 +13,7 @@ from sglang.srt.arg_groups.speculative_hook import _resolve_dflash_draft_kv_ring
 from sglang.srt.disaggregation.utils import draft_kv_ring_row_pairs
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
-from sglang.srt.runtime_context import override_platform
+from sglang.srt.runtime_context import get_context, get_parallel, override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
@@ -331,7 +331,61 @@ class TestSpeculatorsDSparkConfig(unittest.TestCase):
             self._load({"hidden_size": 64})
 
 
-class TestDSparkGqaDraftKVRingRocm(unittest.TestCase):
+class TestDSparkGqaDraftKVRingRocm(CustomTestCase):
+    def test_gqa_ring_pool_page_size_is_not_widened_by_target_dcp(self):
+        """A private GQA ring must use the page width charged by its target."""
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+
+        configurator = object.__new__(KVCacheConfigurator)
+        configurator.is_draft_worker = True
+        configurator.use_mla_backend = False
+        configurator.model_config = SimpleNamespace(hf_config=self._gqa_config())
+        for ring_enabled, expected_scale in ((False, 8), (True, 1)):
+            with (
+                self.subTest(ring_enabled=ring_enabled),
+                get_context().override_server_args(
+                    tp_size=8,
+                    dcp_size=8,
+                    page_size=16,
+                    speculative_dflash_draft_kv_ring=ring_enabled,
+                ),
+                get_parallel().override(attn_dcp_size=8),
+            ):
+                self.assertEqual(configurator.loc_space_scale, expected_scale)
+                self.assertEqual(configurator.pool_page_size, 16 * expected_scale)
+
+    def test_gqa_ring_holds_the_whole_window_under_target_dcp(self):
+        """A GQA draft keeps every position on every rank: its ring must hold the
+        window and a verify block at any target DCP, or window reads alias."""
+        from sglang.srt.speculative.dspark_components.dspark_draft_ring_hip import (
+            build_dspark_draft_kv_ring,
+        )
+
+        window, block = 2048, 8
+        with (
+            get_context().override_server_args(
+                tp_size=8,
+                dcp_size=8,
+                page_size=64,
+                speculative_num_draft_tokens=block,
+            ),
+            get_parallel().override(attn_dcp_size=8, attn_dcp_rank=3),
+        ):
+            ring = build_dspark_draft_kv_ring(
+                draft_hf_config=self._gqa_config(),
+                draft_pool=SimpleNamespace(
+                    maybe_get_custom_mem_pool=lambda: None, size=0
+                ),
+                req_to_token_rows=4,
+                device=torch.device("cpu"),
+                log_rank_zero=False,
+            )
+        self.assertEqual((ring.dcp_size, ring.dcp_rank), (1, 0))
+        seq_len = 3 * ring.rows_per_req + 17
+        positions = torch.arange(seq_len - window, seq_len + block)
+        locs = ring.locs(torch.full_like(positions, 2), positions)
+        self.assertEqual(locs.unique().numel(), positions.numel())
+
     def _gqa_config(self):
         return SimpleNamespace(
             layer_types=["sliding_attention"] * 5,
@@ -344,36 +398,42 @@ class TestDSparkGqaDraftKVRingRocm(unittest.TestCase):
             },
         )
 
-    def test_rocm_gqa_dspark_ring_allowed_on_triton_and_rejected_on_pd_or_cuda(self):
+    def _reason(self, **overrides):
         cfg = self._gqa_config()
-        self.assertIsNone(
-            draft_kv_ring_unsupported_reason(
-                lambda: cfg,
-                draft_backend="triton",
-                dcp_size=8,
-                is_cuda=False,
-                is_dspark=True,
-            )
+        kwargs = dict(
+            draft_backend="triton",
+            dcp_size=8,
+            is_cuda=False,
+            is_hip=True,
+            is_dspark=True,
         )
-        self.assertIsNotNone(
-            draft_kv_ring_unsupported_reason(
-                lambda: cfg,
-                draft_backend="triton",
-                disaggregation_mode="prefill",
-                dcp_size=8,
-                is_cuda=False,
-                is_dspark=True,
-            )
-        )
-        self.assertIsNotNone(
-            draft_kv_ring_unsupported_reason(
-                lambda: cfg,
-                draft_backend="triton",
-                dcp_size=8,
-                is_cuda=True,
-                is_dspark=True,
-            )
-        )
+        kwargs.update(overrides)
+        return draft_kv_ring_unsupported_reason(lambda: cfg, **kwargs)
+
+    def test_rocm_triton_gqa_dspark_ring_is_allowed(self):
+        self.assertIsNone(self._reason())
+
+    def test_dspark_ring_is_rejected_off_rocm_triton(self):
+        """The DSpark ring only has a ROCm Triton reader; other platforms and draft
+        backends must not fall through to the DFLASH ring paths."""
+        for overrides in (
+            dict(is_cuda=True, is_hip=False),
+            dict(is_cuda=False, is_hip=False),
+            dict(draft_backend="fa3"),
+            dict(draft_backend="flashinfer"),
+            # CUDA's MHA ring backends would admit this GQA sliding-window draft.
+            dict(is_cuda=True, is_hip=False, draft_backend="fa4", dcp_size=1),
+            dict(is_cuda=True, is_hip=False, draft_backend="trtllm_mha", dcp_size=1),
+            dict(disaggregation_mode="prefill"),
+        ):
+            with self.subTest(**overrides):
+                self.assertIsNotNone(self._reason(**overrides))
+
+    def test_dspark_ring_needs_static_ragged_verify(self):
+        """Compact and cap-accept verify inject draft KV by pool ids, not ring rows."""
+        for mode in ("compact", "cap-accept"):
+            with self.subTest(mode=mode), envs.SGLANG_RAGGED_VERIFY_MODE.override(mode):
+                self.assertIn("SGLANG_RAGGED_VERIFY_MODE", self._reason())
 
 
 if __name__ == "__main__":

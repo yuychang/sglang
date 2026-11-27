@@ -27,7 +27,7 @@ import numpy as np
 import torch
 
 from sglang.kernels.ops.speculative.dflash_ring_locs import dflash_ring_block_locs
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_parallel, get_schedule, get_spec
 
 
 def draft_kv_ring_unsupported_reason(
@@ -41,6 +41,7 @@ def draft_kv_ring_unsupported_reason(
     dcp_size: int = 1,
     draft_window_size: Optional[int] = None,
     is_cuda: bool = True,
+    is_hip: bool = False,
     is_dspark: bool = False,
 ) -> Optional[str]:
     """Why a ring cannot serve this draft, or None. Loads the draft config only
@@ -54,7 +55,9 @@ def draft_kv_ring_unsupported_reason(
         return "decode host KV buffering receives only SWA state"
     if enable_unified_memory:
         return "--enable-unified-memory places the draft KV in the target's pool"
-    if is_dspark and not is_cuda and draft_backend == "triton":
+    if is_dspark:
+        if not (is_hip and draft_backend == "triton"):
+            return "the DSpark draft KV ring runs only on ROCm's Triton draft backend"
         from sglang.srt.speculative.dspark_components.dspark_draft_ring_hip import (
             rocm_dspark_gqa_ring_unsupported_reason,
         )
@@ -67,6 +70,7 @@ def draft_kv_ring_unsupported_reason(
     from sglang.srt.speculative.draft_worker_common import (
         dflash_draft_reads_rows_by_position,
     )
+
     if not dflash_draft_reads_rows_by_position(draft_backend, dcp_size):
         return f"draft backend {draft_backend!r} has no window index path"
     if draft_window_size is not None:
@@ -92,6 +96,12 @@ def draft_kv_ring_unsupported_reason(
     return None
 
 
+def draft_kv_ring_is_paged(draft_hf_config) -> bool:
+    from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
+
+    return not parse_dflash_draft_config(draft_hf_config=draft_hf_config).is_mla
+
+
 def draft_kv_ring_rows_per_req(
     *, window_left: int, block_size: int, dcp_size: int
 ) -> int:
@@ -101,6 +111,14 @@ def draft_kv_ring_rows_per_req(
     return -(-span // dcp_size) + 1
 
 
+def draft_kv_ring_paged_rows_per_req(
+    *, window_left: int, block_size: int, page_size: int
+) -> int:
+    """A spare page keeps a mid-page read from aliasing the verify block."""
+    span = window_left + 1 + block_size
+    return (-(-span // page_size) + 1) * page_size
+
+
 def draft_kv_ring_rows_per_req_from_config(draft_hf_config) -> int:
     """For this launch's draft, block size and DCP; the draft pool's size and
     the ring's locs both take it from here."""
@@ -108,9 +126,17 @@ def draft_kv_ring_rows_per_req_from_config(draft_hf_config) -> int:
         get_dflash_attention_sliding_window_size,
     )
 
+    window_left = get_dflash_attention_sliding_window_size(draft_hf_config)
+    block_size = int(get_spec().speculative_num_draft_tokens)
+    if draft_kv_ring_is_paged(draft_hf_config):
+        return draft_kv_ring_paged_rows_per_req(
+            window_left=window_left,
+            block_size=block_size,
+            page_size=int(get_schedule().page_size),
+        )
     return draft_kv_ring_rows_per_req(
-        window_left=get_dflash_attention_sliding_window_size(draft_hf_config),
-        block_size=int(get_spec().speculative_num_draft_tokens),
+        window_left=window_left,
+        block_size=block_size,
         dcp_size=get_parallel().attn_dcp_size,
     )
 

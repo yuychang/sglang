@@ -233,5 +233,34 @@ class TestDsparkDpAttentionMoeA2aGate(CustomTestCase):
                 _handle_dspark(server_args)
 
 
+class TestDsparkDraftKVRingOffRocm(CustomTestCase):
+    """The DSpark draft KV ring has a reader only on ROCm Triton: elsewhere an unset or
+    disabled switch leaves it off, and an explicit enable is a launch error."""
+
+    def _handle(self, switch):
+        server_args = _make_dspark_server_args(
+            model_path=_BUNDLED_MODEL_PATH, hf_config=_bundled_hf_config()
+        )
+        ring_switch = envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING
+        with (
+            ring_switch.override(True if switch is None else switch),
+            patch(f"{_HOOK}.current_platform.is_rocm", return_value=False),
+            patch(f"{_HOOK}.current_platform.is_cuda", return_value=True),
+        ):
+            if switch is None:
+                ring_switch.clear()
+            _handle_dspark(server_args)
+        return resolution_result(server_args, "speculative_dflash_draft_kv_ring")
+
+    def test_unset_or_disabled_switch_leaves_the_ring_off(self):
+        for switch in (None, False):
+            with self.subTest(switch=switch):
+                self.assertFalse(self._handle(switch))
+
+    def test_explicit_enable_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "ROCm's Triton draft backend"):
+            self._handle(True)
+
+
 if __name__ == "__main__":
     unittest.main()
