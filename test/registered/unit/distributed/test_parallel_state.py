@@ -37,7 +37,10 @@ not the per-rank group membership logic.
 from __future__ import annotations
 
 import sys
+import threading
 from contextlib import nullcontext
+from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -514,18 +517,18 @@ def test_dcp_disables_quick_allreduce_without_changing_tp_default():
 
 
 def _init_tp8_dcp(
-    is_hip, dcp_size=8, tp_has_quick_allreduce=False, qr_disabled=False
+    is_hip, dcp_size=8, tp_quick_allreduce=None, other_rank_qr_runs=False
 ):
+    """tp_quick_allreduce: None (no QR communicator), "disabled" or "enabled";
+    other_rank_qr_runs: whether another rank's TP group runs QR."""
     created = {}
 
     def mock_init_model_parallel_group(group_ranks, local_rank, backend, **kwargs):
         group = Mock()
         group.device_group = Mock()
-        group.qr_comm = (
-            Mock(disabled=qr_disabled)
-            if tp_has_quick_allreduce and kwargs.get("group_name") == "tp"
-            else None
-        )
+        group.qr_comm = None
+        if tp_quick_allreduce is not None and kwargs.get("group_name") == "tp":
+            group.qr_comm = Mock(disabled=tp_quick_allreduce == "disabled")
         created[kwargs.get("group_name", "unknown")] = group
         return group
 
@@ -552,6 +555,11 @@ def _init_tp8_dcp(
             side_effect=mock_init_model_parallel_group,
         ),
         patch.object(parallel_state, "get_world_group") as mock_world_group,
+        patch.object(
+            parallel_state,
+            "_any_rank_in_world",
+            side_effect=lambda flag: flag or other_rank_qr_runs,
+        ),
     ):
         mock_world = Mock()
         mock_world.device_group = Mock()
@@ -583,11 +591,11 @@ def test_non_hip_full_width_dcp_keeps_separate_group():
     assert dcp_destroys == 1
 
 
-def test_hip_full_width_dcp_keeps_separate_group_when_tp_has_quick_allreduce():
-    """DCP must not inherit an active QuickAllReduce: a quantized QR regime would round
-    the bf16 all-reduce of DCP's MHA merge, so DCP keeps its own QR-free group."""
+def test_hip_full_width_dcp_keeps_separate_group_when_tp_quick_allreduce_runs():
+    """DCP must not reach an enabled TP QuickAllReduce: a quantized QR regime would
+    round the bf16 all-reduce of DCP's MHA merge, so DCP keeps its own QR-free group."""
     created, tp, dcp, dcp_destroys, _ = _init_tp8_dcp(
-        is_hip=True, tp_has_quick_allreduce=True, qr_disabled=False
+        is_hip=True, tp_quick_allreduce="enabled"
     )
     assert dcp is not tp
     assert created["dcp"] is dcp
@@ -595,15 +603,64 @@ def test_hip_full_width_dcp_keeps_separate_group_when_tp_has_quick_allreduce():
     assert dcp_destroys == 1
 
 
-def test_hip_full_width_dcp_reuses_tp_when_quick_allreduce_is_disabled():
-    """With ROCM_QUICK_REDUCE_QUANTIZATION=NONE, TP holds a disabled QuickAllReduce
-    object; full-width DCP still aliases TP to avoid a duplicate RCCL communicator."""
-    created, tp, dcp, _, tp_destroys = _init_tp8_dcp(
-        is_hip=True, tp_has_quick_allreduce=True, qr_disabled=True
+def test_hip_full_width_dcp_follows_any_rank_whose_tp_quick_allreduce_runs():
+    """Ranks must agree on building DCP groups: if another TP group runs QR, a rank
+    whose own QR is disabled still builds the DCP group instead of aliasing."""
+    created, tp, dcp, _, _ = _init_tp8_dcp(
+        is_hip=True, tp_quick_allreduce="disabled", other_rank_qr_runs=True
     )
+    assert dcp is not tp
+    assert created["dcp"] is dcp
+
+
+def test_any_rank_in_world_votes_true_on_every_rank():
+    """The alias vote must be an OR over ranks: a rank whose own flag is False sees True
+    when another rank's flag is True, else the ranks build different DCP groups."""
+    store = torch.distributed.HashStore()
+    local = threading.local()
+    votes, errors = {}, []
+
+    def all_reduce(tensor, op, group):
+        opts = torch.distributed.AllreduceOptions()
+        opts.reduceOp = op
+        group.allreduce([tensor], opts).wait()
+
+    def rank_main(rank, flag):
+        try:
+            # Shorter than the join deadline, so a lone rank times out instead of hanging.
+            pg = torch.distributed.ProcessGroupGloo(
+                store, rank, 2, timedelta(seconds=10)
+            )
+            local.world = SimpleNamespace(world_size=2, cpu_group=pg)
+            votes[rank] = parallel_state._any_rank_in_world(flag)
+        except Exception as exc:
+            errors.append(exc)
+
+    with (
+        patch.object(
+            parallel_state, "get_world_group", side_effect=lambda: local.world
+        ),
+        patch.object(torch.distributed, "all_reduce", side_effect=all_reduce),
+    ):
+        threads = [
+            threading.Thread(target=rank_main, args=(rank, rank == 1), daemon=True)
+            for rank in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert not any(thread.is_alive() for thread in threads)
+    assert not errors, errors
+    assert votes == {0: True, 1: True}
+
+
+def test_hip_full_width_dcp_reuses_tp_group_when_tp_quick_allreduce_is_disabled():
+    """A disabled QR (ROCM_QUICK_REDUCE_QUANTIZATION=NONE, the default) never
+    dispatches, so DCP still reuses TP's coordinator."""
+    created, tp, dcp, _, _ = _init_tp8_dcp(is_hip=True, tp_quick_allreduce="disabled")
     assert "dcp" not in created
     assert dcp is tp
-    assert tp_destroys == 1
 
 
 def test_destroy_model_parallel_destroys_each_aliased_group_once():
