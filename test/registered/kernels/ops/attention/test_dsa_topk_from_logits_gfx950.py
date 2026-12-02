@@ -234,6 +234,49 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
         out = self._run(logits, lengths, tables)
         self._check_set(logits, lengths, tables, out)
 
+    def test_replays_over_crowded_short_and_long_rows_without_clearing_scratch(self):
+        """One captured graph replayed over crowded, short and long rows, mixed
+        and moved between rows each time, its scratch never cleared: every
+        replay leaves ghist and the cursor zero and selects the torch.topk set."""
+        rows, width = 8, 300_000
+        logits = torch.randn(rows, width, device="cuda")
+        lengths = torch.full((rows,), width, dtype=torch.int32, device="cuda")
+        tables = self._tables(rows, width, 29)
+        self._run(logits, lengths, tables, 64)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = self.topk.topk_from_logits(
+                logits,
+                lengths,
+                tables,
+                self.ghist,
+                self.cursor,
+                self.cand_idx,
+                self.cand_val,
+                64,
+            )
+        g = torch.Generator(device="cuda").manual_seed(29)
+        for step in range(6):
+            for r in range(rows):
+                kind = (r + step) % 3
+                if kind == 0:
+                    # over 2048 keys in a 12-bit threshold bin
+                    logits[r] = 64.0 + 64.0 * torch.rand(
+                        width, device="cuda", generator=g
+                    )
+                    lengths[r] = width - r
+                    continue
+                logits[r] = torch.randn(width, device="cuda", generator=g)
+                low, high = (1, TOPK + 1) if kind == 1 else (TOPK + 1, width + 1)
+                lengths[r] = int(
+                    torch.randint(low, high, (), generator=g, device="cuda")
+                )
+            graph.replay()
+            torch.cuda.synchronize()
+            self.assertEqual(int(self.ghist.count_nonzero()), 0, step)
+            self.assertEqual(int(self.cursor.count_nonzero()), 0, step)
+            self._check_set(logits, lengths, tables, out)
+
     def test_graph_replay_matches_eager(self):
         rows, width = 8, 200_000
         logits = torch.randn(rows, width, device="cuda")

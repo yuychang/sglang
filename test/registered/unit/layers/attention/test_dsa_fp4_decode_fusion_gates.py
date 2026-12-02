@@ -12,6 +12,12 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
+def _lanes(workspace, scored=False):
+    """Fp4TopkLanes whose current stream has ``workspace`` (None: capturing on a
+    stream that has none yet)."""
+    return SimpleNamespace(max_cols=512, scored=scored, workspace=lambda: workspace)
+
+
 class TestFuseFp4IndexFrontGate(CustomTestCase):
     def test_excludes_layer_split_pool_direct_and_wrapped(self):
         """fuse_fp4_index_front rejects LayerSplitDSATokenToKVPool directly or inside
@@ -98,9 +104,9 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
 
 
 class TestFp4DecodeTopkGate(CustomTestCase):
-    def test_fp4_topk_workspace_only_for_fp4_index_k_on_one_dcp_rank(self):
-        """fp4_decode_topk serves only the FP4 indexer's DCP1 decode / verify, so the
-        workspace, allocated before the pools are sized, is not built elsewhere."""
+    def test_fp4_topk_lanes_only_for_fp4_index_k_on_one_dcp_rank(self):
+        """fp4_decode_topk serves only the FP4 indexer's DCP1 decode / verify, so its
+        workspaces, allocated before the pools are sized, are not built elsewhere."""
         from sglang.srt.layers.attention.dsa import dsa_indexer_hip
         from sglang.srt.runtime_context import get_parallel
 
@@ -118,7 +124,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
                     return_value=False,
                 ) as hardware,
             ):
-                self.assertIsNone(dsa_indexer_hip.fp4_topk_workspace(indexer, config))
+                self.assertIsNone(dsa_indexer_hip.fp4_topk_lanes(indexer, config))
             self.assertEqual(hardware.called, reaches_hardware_check)
 
     def test_fp4_decode_topk_runs_only_in_place_of_the_legacy_fused_kernel(self):
@@ -141,7 +147,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             cand_idx=torch.zeros(16, 512, dtype=torch.int32),
             cand_val=torch.zeros(16, 512),
         )
-        indexer = SimpleNamespace(_fp4_topk=workspace)
+        indexer = SimpleNamespace(_fp4_topk=_lanes(workspace))
         logits = torch.zeros(rows, width)
         row_ends = torch.full((rows,), width, dtype=torch.int32)
         page_table_1 = torch.zeros(rows, width, dtype=torch.int32)
@@ -214,11 +220,16 @@ class TestFp4DecodeTopkGate(CustomTestCase):
                         indexer, decode, meta(), logits, row_ends
                     )
                 )
-            self.assertIsNone(
-                dsa_indexer_hip.fp4_decode_topk(
-                    SimpleNamespace(_fp4_topk=None), decode, meta(), logits, row_ends
+            for lanes in (None, _lanes(None)):
+                self.assertIsNone(
+                    dsa_indexer_hip.fp4_decode_topk(
+                        SimpleNamespace(_fp4_topk=lanes),
+                        decode,
+                        meta(),
+                        logits,
+                        row_ends,
+                    )
                 )
-            )
         self.assertEqual(len(calls), 2)
 
     def test_fp4_decode_scored_topk_takes_only_8_row_verify_requests(self):
@@ -247,7 +258,11 @@ class TestFp4DecodeTopkGate(CustomTestCase):
         buffers = (torch.zeros(1), torch.zeros(1))
 
         def indexer(**changes):
-            fields = dict(_fp4_topk=workspace, num_init_tokens=0, num_local_tokens=0)
+            fields = dict(
+                _fp4_topk=_lanes(workspace, scored=True),
+                num_init_tokens=0,
+                num_local_tokens=0,
+            )
             fields.update(changes)
             return SimpleNamespace(**fields)
 
@@ -321,7 +336,13 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             self.assertIs(args[10], workspace.cursor)
             declined = [
                 dict(idx=indexer(_fp4_topk=None), mode=verify, seqs=1),
-                dict(idx=indexer(_fp4_topk=bare), mode=verify, seqs=1),
+                dict(idx=indexer(_fp4_topk=_lanes(bare)), mode=verify, seqs=1),
+                # capturing on a stream with no workspace yet
+                dict(
+                    idx=indexer(_fp4_topk=_lanes(None, scored=True)),
+                    mode=verify,
+                    seqs=1,
+                ),
                 dict(idx=indexer(num_init_tokens=1), mode=verify, seqs=1),
                 dict(idx=indexer(num_local_tokens=1), mode=verify, seqs=1),
                 # decode's one row a request, and verify batches it was not measured on
@@ -342,6 +363,49 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             for case in declined:
                 self.assertIsNone(run(**case), case)
         self.assertEqual(len(calls), 2)
+
+    def test_fp4_topk_lanes_give_each_stream_its_own_workspace(self):
+        """No two streams share a workspace: the reserved ones go to the first
+        two streams to launch (capturing or not), a third gets its own, and a
+        stream capturing without one gets none, so it takes the legacy top-k."""
+        from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+
+        eager, graphs, made = object(), object(), []
+
+        def new_workspace(device, max_cols, scored):
+            made.append((device, max_cols, scored))
+            return object()
+
+        lanes = dsa_indexer_hip.Fp4TopkLanes(
+            device=3, max_cols=512, scored=True, reserved=[eager, graphs]
+        )
+        current = [(1, False)]
+        with (
+            patch.object(
+                dsa_indexer_hip, "_current_stream", side_effect=lambda d: current[0]
+            ),
+            patch.object(
+                dsa_indexer_hip, "_new_fp4_topk_workspace", side_effect=new_workspace
+            ),
+        ):
+            self.assertIs(lanes.workspace(), eager)
+            current[0] = (2, True)
+            self.assertIs(lanes.workspace(), graphs)
+            # every graph captured on a stream launches with its workspace
+            self.assertIs(lanes.workspace(), graphs)
+            # a zero fill captured now would only run at replay
+            current[0] = (3, True)
+            self.assertIsNone(lanes.workspace())
+            self.assertEqual(made, [])
+            current[0] = (3, False)
+            third = lanes.workspace()
+            self.assertEqual(made, [(3, 512, True)])
+            current[0] = (3, True)
+            self.assertIs(lanes.workspace(), third)
+            current[0] = (1, False)
+            self.assertIs(lanes.workspace(), eager)
+        self.assertEqual(len({id(eager), id(graphs), id(third)}), 3)
+        self.assertEqual(len(made), 1)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import logging
-from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 import msgspec
 import torch
@@ -245,7 +245,7 @@ def init_indexer_hip(indexer, config) -> None:
     if _is_gfx95:
         indexer.rocm_nope_prologue = make_rocm_nope_prologue(indexer)
     indexer._hist_topk = hist_topk_workspace(indexer, config)
-    indexer._fp4_topk = fp4_topk_workspace(indexer, config)
+    indexer._fp4_topk = fp4_topk_lanes(indexer, config)
     # pick the prefill logits kernel now, not inside a graph capture
     _prefill_mqa_logits_fn()
 
@@ -545,23 +545,88 @@ _FP4_TOPK_MAX_ROWS = 16
 
 
 class Fp4TopkWorkspace(msgspec.Struct, frozen=True):
-    """The gfx950 FP4 decode top-k's scratch for _FP4_TOPK_MAX_ROWS rows of up
-    to max_cols logits, shared by every layer."""
+    """One stream's scratch for the gfx950 FP4 decode top-k: _FP4_TOPK_MAX_ROWS
+    rows of up to Fp4TopkLanes.max_cols logits, shared by every layer."""
 
     ghist: torch.Tensor
     cursor: torch.Tensor
     cand_idx: torch.Tensor
     cand_val: torch.Tensor
-    # the gfx950 FP4 scorer's histograms, None where it did not build
+    # the gfx950 FP4 scorer's histograms, None where it does not run
     scored_ghist: Optional[torch.Tensor] = None
 
 
-_FP4_TOPK_WORKSPACES: Dict[int, Fp4TopkWorkspace] = {}
+class Fp4TopkLanes(msgspec.Struct):
+    """The gfx950 FP4 decode top-k's workspaces, one per stream that launches it,
+    so no two launches that may run at once share a histogram, cursor or
+    candidates (each launch leaves the first two zero for the next). A graph
+    launches with its capture stream's, as every graph captured there does:
+    they share that stream's memory pool, so they never run at once either."""
+
+    device: int
+    max_cols: int
+    scored: bool
+    # allocated before the pools were sized, for the first streams to launch:
+    # the eager one and the graphs' capture stream
+    reserved: List[Fp4TopkWorkspace] = msgspec.field(default_factory=list)
+    by_stream: Dict[int, Fp4TopkWorkspace] = msgspec.field(default_factory=dict)
+
+    def workspace(self) -> Optional[Fp4TopkWorkspace]:
+        """The current stream's workspace; None while capturing on a stream that
+        has none, as a zero fill captured now would only run at replay."""
+        stream, capturing = _current_stream(self.device)
+        workspace = self.by_stream.get(stream)
+        if workspace is None:
+            if self.reserved:
+                workspace = self.reserved.pop(0)
+            elif capturing:
+                return None
+            else:
+                workspace = _new_fp4_topk_workspace(
+                    self.device, self.max_cols, self.scored
+                )
+                logger.info(
+                    "DSA indexer: gfx950 FP4 top-k workspace for stream %x", stream
+                )
+            self.by_stream[stream] = workspace
+        return workspace
 
 
-def fp4_topk_workspace(indexer, config) -> Optional[Fp4TopkWorkspace]:
-    """The gfx950 decode top-k's workspace, allocated before the pools are
-    sized, or None where it does not run."""
+def _current_stream(device: int) -> Tuple[int, bool]:
+    stream = torch.cuda.current_stream(device)
+    return stream.cuda_stream, torch.cuda.is_current_stream_capturing()
+
+
+def _new_fp4_topk_workspace(
+    device: int, max_cols: int, scored: bool
+) -> Fp4TopkWorkspace:
+    from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits as hip_logits
+    from sglang.kernels.ops.attention.dsa.hip_gfx950 import topk as hip_topk
+
+    rows = _FP4_TOPK_MAX_ROWS
+    return Fp4TopkWorkspace(
+        ghist=torch.zeros(
+            (rows, hip_topk.hist_stride()), dtype=torch.int32, device=device
+        ),
+        cursor=torch.zeros((rows, 32), dtype=torch.int32, device=device),
+        cand_idx=torch.empty((rows, max_cols), dtype=torch.int32, device=device),
+        cand_val=torch.empty((rows, max_cols), dtype=torch.float32, device=device),
+        scored_ghist=(
+            torch.zeros(
+                (rows, hip_logits.hist_stride()), dtype=torch.int32, device=device
+            )
+            if scored
+            else None
+        ),
+    )
+
+
+_FP4_TOPK_LANES: Dict[int, Fp4TopkLanes] = {}
+
+
+def fp4_topk_lanes(indexer, config) -> Optional[Fp4TopkLanes]:
+    """The gfx950 decode top-k's workspaces, the first two allocated before the
+    pools are sized, or None where it does not run."""
     from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits as hip_logits
     from sglang.kernels.ops.attention.dsa.hip_gfx950 import loader
     from sglang.kernels.ops.attention.dsa.hip_gfx950 import topk as hip_topk
@@ -579,33 +644,28 @@ def fp4_topk_workspace(indexer, config) -> Optional[Fp4TopkWorkspace]:
     if loader.topk_module_or_none() is None:
         return None
     device = torch.cuda.current_device()
-    workspace = _FP4_TOPK_WORKSPACES.get(device)
-    if workspace is None:
+    lanes = _FP4_TOPK_LANES.get(device)
+    if lanes is None:
         # the req_to_token row width, then 4 more pages of slack
         width = get_req_to_token_row_width(config.max_position_embeddings)
         max_cols = (-(-width // 64) + 4) * 64
-        rows = _FP4_TOPK_MAX_ROWS
-        scored_ghist = None
-        if (
+        scored = (
             indexer.n_heads == hip_logits.HEADS
             and loader.fp4_logits_modules_or_none() is not None
-        ):
-            scored_ghist = torch.zeros(
-                (rows, hip_logits.hist_stride()), dtype=torch.int32, device=device
-            )
-            print_info_once("DSA indexer: gfx950 FP4 scorer for 8-row verify")
-        workspace = Fp4TopkWorkspace(
-            ghist=torch.zeros(
-                (rows, hip_topk.hist_stride()), dtype=torch.int32, device=device
-            ),
-            cursor=torch.zeros((rows, 32), dtype=torch.int32, device=device),
-            cand_idx=torch.empty((rows, max_cols), dtype=torch.int32, device=device),
-            cand_val=torch.empty((rows, max_cols), dtype=torch.float32, device=device),
-            scored_ghist=scored_ghist,
         )
-        _FP4_TOPK_WORKSPACES[device] = workspace
+        if scored:
+            print_info_once("DSA indexer: gfx950 FP4 scorer for 8-row verify")
+        lanes = Fp4TopkLanes(
+            device=device,
+            max_cols=max_cols,
+            scored=scored,
+            reserved=[
+                _new_fp4_topk_workspace(device, max_cols, scored) for _ in range(2)
+            ],
+        )
+        _FP4_TOPK_LANES[device] = lanes
         print_info_once("DSA indexer: gfx950 FP4 decode top-k")
-    return workspace
+    return lanes
 
 
 def _fp4_topk_page_table_1(
@@ -615,8 +675,8 @@ def _fp4_topk_page_table_1(
     on a DCP1 batch of rows x width logits, else None."""
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 
-    workspace = indexer._fp4_topk
-    if workspace is None:
+    lanes = indexer._fp4_topk
+    if lanes is None:
         return None
     mode = forward_batch.forward_mode
     if not (mode.is_decode_or_idle() or mode.is_target_verify()):
@@ -632,9 +692,9 @@ def _fp4_topk_page_table_1(
     page_table_1 = metadata.get_page_table_1()
     if page_table_1 is None or page_table_1.shape[0] < rows:
         return None
-    if not 1 <= rows <= workspace.ghist.shape[0]:
+    if not 1 <= rows <= _FP4_TOPK_MAX_ROWS:
         return None
-    if width > workspace.cand_idx.shape[1]:
+    if width > lanes.max_cols:
         return None
     return page_table_1
 
@@ -651,7 +711,9 @@ def fp4_decode_topk(
     page_table_1 = _fp4_topk_page_table_1(indexer, forward_batch, metadata, rows, width)
     if page_table_1 is None:
         return None
-    workspace = indexer._fp4_topk
+    workspace = indexer._fp4_topk.workspace()
+    if workspace is None:
+        return None
     return hip_topk.topk_from_logits(
         logits,
         row_ends,
@@ -683,8 +745,8 @@ def fp4_decode_scored_topk(
     None where those run."""
     from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits as hip_logits
 
-    workspace = indexer._fp4_topk
-    if workspace is None or workspace.scored_ghist is None:
+    lanes = indexer._fp4_topk
+    if lanes is None or not lanes.scored:
         return None
     # the histogram counts the scores before _mask_init_and_local_tokens
     if indexer.num_init_tokens or indexer.num_local_tokens:
@@ -697,6 +759,9 @@ def fp4_decode_scored_topk(
         return None
     page_table_1 = _fp4_topk_page_table_1(indexer, forward_batch, metadata, rows, width)
     if page_table_1 is None:
+        return None
+    workspace = lanes.workspace()
+    if workspace is None:
         return None
     return hip_logits.fp4_paged_mqa_topk(
         query,

@@ -368,6 +368,36 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
             self._assert_workspace_zero()
             self._check_set(logits, lengths, page_table_1, out)
 
+    def test_replays_over_crowded_short_and_long_rows_without_clearing_scratch(self):
+        """One captured graph replayed over all-tied (crowded), mixed short and
+        long, and long rows in turn, its scratch never cleared: every replay
+        leaves the histograms and cursor zero and selects the torch.topk set."""
+        seq_lens = [250_000, 180_000]
+        c = _case(8, seq_lens, 33)
+        rows = c["lengths"].numel()
+        page_table_1 = _slot_table(rows, c["width"], 33)
+        self._topk(c, page_table_1)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = self._topk(c, page_table_1)
+        sources = [
+            _case(8, seq_lens, 34, same_keys=True),
+            _case(8, seq_lens, 35),
+            _case(8, seq_lens, 36),
+        ]
+        for step in range(6):
+            src = sources[step % 3]
+            for name in ("payload", "scale", "weights", "tables", "lengths"):
+                c[name].copy_(src[name])
+            c["query"].payload.copy_(src["query"].payload)
+            c["query"].scale.copy_(src["query"].scale)
+            if step % 3 == 1:
+                # every other row at most 2048 keys long
+                c["lengths"][::2] = torch.arange(1, rows + 1, 2, device="cuda") * 400
+            graph.replay()
+            self._assert_workspace_zero()
+            self._check_set(_flydsl_logits(c), c["lengths"], page_table_1, out)
+
     def test_graph_replay_matches_eager(self):
         c = _case(8, [250_000, 180_000], 31)
         rows = c["lengths"].numel()
