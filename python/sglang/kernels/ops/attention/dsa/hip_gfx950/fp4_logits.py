@@ -27,6 +27,28 @@ MAX_ROWS_PER_SEQ = 8
 # one block a CU, shared out between the requests
 SCORER_BLOCKS = 256
 TOPK_BLOCKS_PER_ROW = 64
+# the query geometry the scorer is built for: 32 heads of 128 e2m1, each row's
+# ue8m0 scales in 256 bytes
+HEADS = 32
+HEAD_BYTES = 64
+QUERY_SCALE_BYTES = 256
+
+
+def takes(query: Fp4IndexQuery, weights: torch.Tensor) -> bool:
+    """Whether fp4_paged_mqa_topk scores these queries and weights: contiguous
+    uint8 payload [rows, 32, 64] and scales, and fp32 weights [rows, 32]."""
+    rows = query.shape[0]
+    payload, scale = query.payload, query.scale
+    return (
+        payload.shape == (rows, HEADS, HEAD_BYTES)
+        and payload.dtype == scale.dtype == torch.uint8
+        and scale.numel() == rows * QUERY_SCALE_BYTES
+        and weights.shape == (rows, HEADS)
+        and weights.dtype == torch.float32
+        and payload.is_contiguous()
+        and scale.is_contiguous()
+        and weights.is_contiguous()
+    )
 
 
 def fp4_paged_mqa_topk(

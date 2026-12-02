@@ -284,6 +284,28 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
         self._assert_workspace_zero()
         self._check_set(_flydsl_logits(c), c["lengths"], page_table_1, out)
 
+    def test_takes_exactly_the_head_counts_the_kernel_scores(self):
+        """srt dispatches by takes(): 16-, 48- and 64-head queries, which the
+        launcher rejects, go to FlyDSL instead."""
+        from sglang.kernels.ops.attention.dsa import fp4_index_hip
+
+        c = _case(8, [5_000], 41)
+        page_table_1 = _slot_table(8, c["width"], 41)
+        for heads in (16, 32, 48, 64):
+            c["query"] = fp4_index_hip.Fp4IndexQuery(
+                payload=torch.zeros(8, heads, 64, dtype=torch.uint8, device="cuda"),
+                scale=c["query"].scale,
+            )
+            c["weights"] = torch.zeros(8, heads, device="cuda")
+            takes = self.fp4_logits.takes(c["query"], c["weights"])
+            self.assertEqual(takes, heads == HEADS, heads)
+            if takes:
+                self._topk(c, page_table_1)
+            else:
+                with self.assertRaisesRegex(RuntimeError, "Tensor match failed"):
+                    self._topk(c, page_table_1)
+        self._assert_workspace_zero()
+
     def test_crowded_threshold_bin_selects_the_torch_topk_set(self):
         """Over 2048 distinct keys in the threshold bin, as one layer's decode
         scores cluster: a second launch splits the bin on the next key bits, so

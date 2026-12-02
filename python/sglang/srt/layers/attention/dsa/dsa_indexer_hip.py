@@ -586,7 +586,10 @@ def fp4_topk_workspace(indexer, config) -> Optional[Fp4TopkWorkspace]:
         max_cols = (-(-width // 64) + 4) * 64
         rows = _FP4_TOPK_MAX_ROWS
         scored_ghist = None
-        if loader.fp4_logits_modules_or_none() is not None:
+        if (
+            indexer.n_heads == hip_logits.HEADS
+            and loader.fp4_logits_modules_or_none() is not None
+        ):
             scored_ghist = torch.zeros(
                 (rows, hip_logits.hist_stride()), dtype=torch.int32, device=device
             )
@@ -674,9 +677,10 @@ def fp4_decode_scored_topk(
     row_ends: torch.Tensor,
     width: int,
 ) -> Optional[torch.Tensor]:
-    """metadata.topk_transform's slots for one or two 8-row verify requests from
-    the gfx950 FP4 scorer, whose histogram the top-k selects from, in place of
-    FlyDSL's logits and fp4_decode_topk; or None where those run."""
+    """metadata.topk_transform's slots for one or two 8-row verify requests of
+    the query geometry the gfx950 FP4 scorer takes, from that scorer and the
+    top-k on its histogram, in place of FlyDSL's logits and fp4_decode_topk; or
+    None where those run."""
     from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits as hip_logits
 
     workspace = indexer._fp4_topk
@@ -689,7 +693,7 @@ def fp4_decode_scored_topk(
     rows, seqs = query.shape[0], request_tables.shape[0]
     if seqs not in (1, 2) or rows != hip_logits.MAX_ROWS_PER_SEQ * seqs:
         return None
-    if weights.dtype != torch.float32:
+    if not hip_logits.takes(query, weights):
         return None
     page_table_1 = _fp4_topk_page_table_1(indexer, forward_batch, metadata, rows, width)
     if page_table_1 is None:

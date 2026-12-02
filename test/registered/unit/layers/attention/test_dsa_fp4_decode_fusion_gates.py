@@ -223,8 +223,9 @@ class TestFp4DecodeTopkGate(CustomTestCase):
 
     def test_fp4_decode_scored_topk_takes_only_8_row_verify_requests(self):
         """The gfx950 FP4 scorer stands in for FlyDSL's logits and the gfx950
-        top-k for one or two 8-row verify requests on fp32 weights, where nothing
-        rewrites the logits after scoring (its histogram counts them as scored)."""
+        top-k for one or two 8-row verify requests of 32 heads on fp32 weights,
+        where nothing rewrites the logits after scoring (its histogram counts
+        them as scored)."""
         from sglang.kernels.ops.attention.dsa import fp4_index_hip
         from sglang.srt.environ import envs
         from sglang.srt.layers.attention.dsa import dsa_indexer_hip
@@ -260,10 +261,19 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             fields.update(changes)
             return SimpleNamespace(**fields)
 
-        def run(idx, mode, seqs, rows_per_seq=8, md=None, dtype=torch.float32):
+        def run(
+            idx,
+            mode,
+            seqs,
+            rows_per_seq=8,
+            md=None,
+            dtype=torch.float32,
+            heads=32,
+            weight_heads=None,
+        ):
             rows = seqs * rows_per_seq
             query = fp4_index_hip.Fp4IndexQuery(
-                payload=torch.zeros(rows, 32, 64, dtype=torch.uint8),
+                payload=torch.zeros(rows, heads, 64, dtype=torch.uint8),
                 scale=torch.zeros(rows, 1, 4, 16, 4, dtype=torch.uint8),
             )
             return dsa_indexer_hip.fp4_decode_scored_topk(
@@ -271,7 +281,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
                 SimpleNamespace(forward_mode=mode),
                 md if md is not None else meta(),
                 query,
-                torch.zeros(rows, 32, dtype=dtype),
+                torch.zeros(rows, weight_heads or heads, dtype=dtype),
                 buffers,
                 torch.zeros(seqs, 4, dtype=torch.int32),
                 torch.arange(0, rows + 1, rows_per_seq, dtype=torch.int32),
@@ -319,6 +329,11 @@ class TestFp4DecodeTopkGate(CustomTestCase):
                 dict(idx=indexer(), mode=verify, seqs=1, rows_per_seq=4),
                 dict(idx=indexer(), mode=verify, seqs=3),
                 dict(idx=indexer(), mode=verify, seqs=1, dtype=torch.bfloat16),
+                # head counts the 32-head scorer rejects go to FlyDSL
+                dict(idx=indexer(), mode=verify, seqs=1, heads=16),
+                dict(idx=indexer(), mode=verify, seqs=2, heads=48),
+                dict(idx=indexer(), mode=verify, seqs=1, heads=64),
+                dict(idx=indexer(), mode=verify, seqs=1, weight_heads=64),
                 dict(idx=indexer(), mode=ForwardMode.DRAFT_EXTEND_V2, seqs=1),
                 dict(
                     idx=indexer(), mode=verify, seqs=1, md=meta(force_unfused_topk=True)
