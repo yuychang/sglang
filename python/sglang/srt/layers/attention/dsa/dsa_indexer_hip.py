@@ -393,6 +393,8 @@ def store_index_k_prenorm(indexer, forward_batch, layer_id: int, key) -> None:
 
 def fp4_index_front_static_ok(indexer) -> bool:
     """Init-static portion of ``fuse_fp4_index_front`` (model/indexer geometry)."""
+    from sglang.kernels.ops.attention.dsa import fp4_index_hip
+
     kn = indexer.k_norm
     return (
         indexer.fp4_index_k
@@ -403,8 +405,7 @@ def fp4_index_front_static_ok(indexer) -> bool:
         and isinstance(kn, Fp32LayerNormHip)
         and kn.use_bias
         and kn.elementwise_affine
-        and kn.weight.dtype == torch.float32
-        and kn.bias.dtype == torch.float32
+        and fp4_index_hip.front_covered(indexer.n_heads, kn.weight, kn.bias)
     )
 
 

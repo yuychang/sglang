@@ -331,6 +331,77 @@ def _fp4_k_norm_store_and_q_head_gate_kernel(
     )
 
 
+def front_covered(
+    heads: int, norm_weight: torch.Tensor, norm_bias: Optional[torch.Tensor]
+) -> bool:
+    """Whether indexer_fp4_front_prenorm takes an indexer of ``heads`` 128-dim
+    heads and this k_norm: AITER's FP4 query layout packs 16-head groups, at most
+    64 heads, and the fused LayerNorm is FP32 affine with a bias over 128."""
+    return (
+        heads % 16 == 0
+        and 0 < heads <= 64
+        and norm_bias is not None
+        and norm_weight.dtype == norm_bias.dtype == torch.float32
+        and norm_weight.shape == norm_bias.shape == (HEAD_DIM,)
+        and norm_weight.is_contiguous()
+        and norm_bias.is_contiguous()
+    )
+
+
+def _check_front_tensors(key, norm, loc, k_payload, k_scale, query, gate) -> None:
+    device = query.device
+    assert query.is_cuda and all(
+        t.device == device for t in (key, *norm, loc, k_payload, k_scale, gate)
+    )
+    assert key.dtype == query.dtype == gate.dtype == torch.bfloat16
+    assert key.ndim == 2 and key.shape[-1] == HEAD_DIM and key.stride(-1) == 1
+    assert loc.ndim == 1 and loc.is_contiguous()
+    assert loc.dtype in (torch.int32, torch.int64)
+    assert k_payload.dtype == k_scale.dtype == torch.uint8
+    assert k_payload.is_contiguous() and k_scale.is_contiguous()
+    assert k_payload.shape[1:] == (PAYLOAD_PAGE_BYTES,)
+    assert k_scale.shape[1:] == (SCALE_PAGE_BYTES,)
+    assert query.ndim == 3 and query.shape[-1] == HEAD_DIM and query.is_contiguous()
+    assert gate.shape == query.shape[:2] and gate.stride(-1) == 1
+
+
+class _FrontMlaArgs(NamedTuple):
+    """The MLA store's kernel arguments; zero nope blocks compile it out."""
+
+    tensors: tuple
+    nope: int = 0
+    rope: int = 0
+    row_bytes: int = 0
+
+
+def _front_mla_args(
+    key: torch.Tensor,
+    k_tokens: int,
+    mla_rows: Optional[Fp8DsMlaRows],
+    mla_kv_buffer: Optional[torch.Tensor],
+) -> _FrontMlaArgs:
+    if mla_rows is None:
+        return _FrontMlaArgs(tensors=(key,) * 5 + (0, 0))
+    k_nope, k_rope = mla_rows.k_nope, mla_rows.k_rope
+    assert mla_kv_buffer is not None and set_mla_kv_buffer_fp8_ds_mla_covered(
+        mla_kv_buffer, k_nope, k_rope
+    )
+    assert k_nope.ndim == k_rope.ndim == 2 and k_nope.shape[0] >= k_tokens
+    nope, rope = k_nope.shape[-1], k_rope.shape[-1]
+    return _FrontMlaArgs(
+        tensors=(
+            *fp8_ds_mla_row_views(mla_kv_buffer, nope, rope),
+            k_nope,
+            k_rope,
+            k_nope.stride(0),
+            k_rope.stride(0),
+        ),
+        nope=nope,
+        rope=rope,
+        row_bytes=mla_kv_buffer.shape[-1],
+    )
+
+
 def indexer_fp4_front_prenorm(
     *,
     key: torch.Tensor,
@@ -347,85 +418,34 @@ def indexer_fp4_front_prenorm(
     mla_kv_buffer: Optional[torch.Tensor] = None,
     mla_scale_ue8m0: bool = False,
 ) -> tuple[Fp4IndexQuery, torch.Tensor]:
-    """Fused k_norm + MXFP4 index-K store + MXFP4 indexer Q/gate pack in one launch.
+    """k_norm, the MXFP4 index-K store and the MXFP4 indexer query/gate pack in
+    one launch, plus the fp8_ds_mla store of ``mla_rows`` when given.
 
-    Coverage: gfx950 HIP; BF16 key [Tk, 128], query [Tq, H, 128], gate [Tq, H] with
-    H % 16 == 0 and H <= 64; FP32 affine LayerNorm with bias (length 128); contiguous
-    64-key uint8 page buffers (4096 B payload, 256 B scale); int32/int64 loc (< 0 skips).
-    Single-warp 2D [1, 128] reduction matches Fp32LayerNormHip's single-row decode/verify
-    kernel (rows_per_block=1) bit-for-bit; larger multi-row Fp32LayerNormHip tiles differ
-    only by FP32 non-associativity. Rejects non-contiguous page buffers or mismatched devices.
-
-    ``mla_rows`` go to the same locs of the layer's fp8_ds_mla ``mla_kv_buffer`` (one
-    unsharded DCP rank, set_mla_kv_buffer_fp8_ds_mla_covered), the bytes
-    set_mla_kv_buffer_fp8_ds_mla_triton writes; ``mla_rows.stored`` is then set.
+    Takes BF16 key [Tk, 128], query [Tq, H, 128] and gate [Tq, H] (front_covered
+    for H and the norm), contiguous 64-key uint8 pages (4096 B payload, 256 B
+    scale) and int32/int64 loc, a negative loc skipping its key. A row's
+    LayerNorm is Fp32LayerNormHip's single-row kernel bit for bit (its multi-row
+    tiles differ by FP32 summation order). ``mla_rows`` go to the same locs of the
+    fp8_ds_mla ``mla_kv_buffer`` (one unsharded DCP rank), byte for byte as
+    set_mla_kv_buffer_fp8_ds_mla_triton; ``mla_rows.stored`` is then set.
     """
-    device = query.device
-    assert (
-        query.is_cuda
-        and key.device == device
-        and norm_weight.device == device
-        and norm_bias.device == device
-        and loc.device == device
-        and k_payload.device == device
-        and k_scale.device == device
-        and gate.device == device
-    )
-    assert key.dtype == torch.bfloat16
-    assert key.ndim == 2 and key.shape[-1] == HEAD_DIM and key.stride(-1) == 1
-    assert (
-        norm_weight.dtype == torch.float32
-        and norm_bias.dtype == torch.float32
-        and norm_weight.shape == (HEAD_DIM,)
-        and norm_bias.shape == (HEAD_DIM,)
-        and norm_weight.is_contiguous()
-        and norm_bias.is_contiguous()
-    )
-    assert (
-        loc.ndim == 1
-        and loc.is_contiguous()
-        and loc.dtype in (torch.int32, torch.int64)
-    )
-    assert k_payload.dtype == k_scale.dtype == torch.uint8
-    assert k_payload.is_contiguous() and k_scale.is_contiguous()
-    assert k_payload.shape[1:] == (PAYLOAD_PAGE_BYTES,) and k_scale.shape[1:] == (
-        SCALE_PAGE_BYTES,
-    )
-    assert query.dtype == torch.bfloat16
-    assert query.ndim == 3 and query.shape[-1] == HEAD_DIM and query.is_contiguous()
     tokens, heads, _ = query.shape
-    assert heads % 16 == 0 and heads <= 64, (
-        f"{heads} heads: AITER takes 16-head groups up to 64"
+    assert front_covered(heads, norm_weight, norm_bias), heads
+    _check_front_tensors(
+        key, (norm_weight, norm_bias), loc, k_payload, k_scale, query, gate
     )
-    assert gate.dtype == torch.bfloat16
-    assert gate.shape == (tokens, heads) and gate.stride(-1) == 1
+    device = query.device
     q_payload = torch.empty(
         (tokens, heads, HEAD_DIM // 2), dtype=torch.uint8, device=device
     )
     q_scale = torch.empty((tokens, 1, 4, 16, 4), dtype=torch.uint8, device=device)
     weights = torch.empty((tokens, heads, 1), dtype=torch.float32, device=device)
     k_tokens = min(key.shape[0], loc.shape[0])
+    mla = _front_mla_args(key, k_tokens, mla_rows, mla_kv_buffer)
+    mla_blocks = mla.nope // 128
     rows = max(tokens, k_tokens)
-    # placeholders for a launch without the MLA store, whose blocks compile out
-    mla_args, mla_nope, mla_rope, mla_row_bytes = (key,) * 5 + (0, 0), 0, 0, 0
-    if mla_rows is not None:
-        k_nope, k_rope = mla_rows.k_nope, mla_rows.k_rope
-        assert mla_kv_buffer is not None and set_mla_kv_buffer_fp8_ds_mla_covered(
-            mla_kv_buffer, k_nope, k_rope
-        )
-        assert k_nope.ndim == k_rope.ndim == 2 and k_nope.shape[0] >= k_tokens
-        mla_nope, mla_rope = k_nope.shape[-1], k_rope.shape[-1]
-        mla_row_bytes = mla_kv_buffer.shape[-1]
-        mla_args = (
-            *fp8_ds_mla_row_views(mla_kv_buffer, mla_nope, mla_rope),
-            k_nope,
-            k_rope,
-            k_nope.stride(0),
-            k_rope.stride(0),
-        )
-    mla_blocks = mla_nope // 128
-    fp8 = torch.finfo(torch.float8_e4m3fn)
     if rows:
+        fp8 = torch.finfo(torch.float8_e4m3fn)
         hb = _FRONT_Q_HEADS_PER_PROGRAM
         q_groups = 64 // hb
         grid_y = q_groups + ((2 + mla_blocks if mla_blocks else 1) if k_tokens else 0)
@@ -451,10 +471,10 @@ def indexer_fp4_front_prenorm(
             softmax_scale,
             hb,
             q_groups,
-            *mla_args,
-            MLA_ROW_BYTES=mla_row_bytes,
+            *mla.tensors,
+            MLA_ROW_BYTES=mla.row_bytes,
             MLA_NOPE_BLOCKS=mla_blocks,
-            MLA_DIM_ROPE=mla_rope,
+            MLA_DIM_ROPE=mla.rope,
             FP8_MIN=fp8.min,
             FP8_MAX=fp8.max,
             MLA_SCALE_UE8M0=mla_scale_ue8m0,

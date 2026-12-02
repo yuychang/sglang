@@ -21,7 +21,8 @@ def _lanes(workspace, scored=False):
 class TestFuseFp4IndexFrontGate(CustomTestCase):
     def test_excludes_layer_split_pool_direct_and_wrapped(self):
         """fuse_fp4_index_front rejects LayerSplitDSATokenToKVPool directly or inside
-        HybridLinearKVPool, and rejects plain LayerNorm (requires Fp32LayerNormHip)."""
+        HybridLinearKVPool, plain LayerNorm (requires Fp32LayerNormHip), and head
+        counts outside the front's 16-head groups of at most 64."""
         from sglang.srt.layers.attention.dsa import dsa_indexer_hip
         from sglang.srt.layers.layernorm import LayerNorm
         from sglang.srt.mem_cache.dsa_cache_layer_split import (
@@ -37,6 +38,7 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
             bf16_head_gate=True,
             head_dim=128,
             block_size=128,
+            n_heads=32,
             k_norm=kn,
         )
         fb = SimpleNamespace(forward_mode=ForwardMode.DECODE)
@@ -71,6 +73,11 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
                 self.assertFalse(
                     dsa_indexer_hip.fuse_fp4_index_front(indexer_plain_ln, fb)
                 )
+                for heads, taken in ((16, True), (64, True), (24, False), (80, False)):
+                    other = SimpleNamespace(**{**indexer.__dict__, "n_heads": heads})
+                    self.assertEqual(
+                        dsa_indexer_hip.fuse_fp4_index_front(other, fb), taken, heads
+                    )
             with patch(
                 "sglang.srt.model_executor.forward_context.get_token_to_kv_pool",
                 return_value=direct_split,
