@@ -97,7 +97,6 @@ def _reduce_v_absorb_kernel(
     W,
     Y,
     GATE,
-    T,
     sw_h,
     sw_k,
     sw_n,
@@ -110,39 +109,37 @@ def _reduce_v_absorb_kernel(
     H_PADDED: tl.constexpr,
     K: tl.constexpr,
     N: tl.constexpr,
-    BLOCK_T: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     HAS_GATE: tl.constexpr,
 ):
     h = tl.program_id(0)
-    nb = tl.program_id(1)
-    t = tl.program_id(2) * BLOCK_T + tl.arange(0, BLOCK_T)
-    n = nb * BLOCK_N + tl.arange(0, BLOCK_N)
+    n = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    t = tl.program_id(2)
     s = tl.arange(0, ACTIVE_SPLITS_POW2)
-    t_ok = t < T
-    ts_mask = t_ok[:, None] & (s < ACTIVE_SPLITS)[None, :]
-    ts_row = (t.to(tl.int64)[:, None] * KV_SPLITS + s[None, :]) * H_PADDED + h
-    # The split weights as _sparse_mla_reduce_kernel forms them, a row of them a token.
-    lse = tl.load(LSE + ts_row, mask=ts_mask, other=-3.4e38)
-    lse_max = tl.max(lse, axis=1)
-    w_sum = tl.sum(tl.exp2(lse - lse_max[:, None]), axis=1)
-    scale = tl.exp2(
-        lse - lse_max[:, None] - tl.log2(tl.maximum(w_sum, 1.0e-30))[:, None]
-    )
-    acc = tl.zeros((BLOCK_T, BLOCK_N), dtype=tl.float32)
-    for k0 in range(0, K, BLOCK_K):
-        k = k0 + tl.arange(0, BLOCK_K)
+    s_ok = s < ACTIVE_SPLITS
+    row = (t.to(tl.int64) * KV_SPLITS + s) * H_PADDED + h
+    # The split weights as _sparse_mla_reduce_kernel forms them.
+    lse = tl.load(LSE + row, mask=s_ok, other=-3.4e38)
+    lse_max = tl.max(lse, axis=0)
+    w_sum = tl.sum(tl.exp2(lse - lse_max), axis=0)
+    scale = tl.exp2(lse - lse_max - tl.log2(tl.maximum(w_sum, 1.0e-30)))
+    # The token is row 0 of 16-row MFMA tiles whose other rows stay zero.
+    r = tl.arange(0, 16)
+    acc = tl.zeros((16, BLOCK_N), dtype=tl.float32)
+    for kb in tl.static_range(K // BLOCK_K):
+        k = kb * BLOCK_K + tl.arange(0, BLOCK_K)
         a = tl.load(
-            ACC + ts_row[:, :, None] * K + k[None, None, :],
-            mask=ts_mask[:, :, None],
-            other=0.0,
+            ACC + row[:, None] * K + k[None, :], mask=s_ok[:, None], other=0.0
         ).to(tl.float32)
         # The reduce's bf16 output is the GEMM's operand.
-        x = tl.sum(a * scale[:, :, None], axis=1).to(tl.bfloat16).to(tl.float32)
-        w = tl.load(W + h * sw_h + k[:, None] * sw_k + n[None, :] * sw_n).to(tl.float32)
-        acc += tl.sum(x[:, :, None] * w[None, :, :], axis=1)
-    _gate_and_store(acc, GATE, Y, t, n, t_ok[:, None], h, sg_t, sy_t, sy_h, N, HAS_GATE)
+        x = tl.sum(a * scale[:, None], axis=0).to(tl.bfloat16)
+        x = tl.where(r[:, None] == 0, x[None, :], 0.0).to(tl.bfloat16)
+        w = tl.load(W + h * sw_h + k[:, None] * sw_k + n[None, :] * sw_n)
+        acc = tl.dot(x, w, acc)
+    _gate_and_store(
+        acc, GATE, Y, t + r, n, (r == 0)[:, None], h, sg_t, sy_t, sy_h, N, HAS_GATE
+    )
 
 
 def covered(attn_output: torch.Tensor, w_vc: torch.Tensor) -> bool:
@@ -239,12 +236,14 @@ def reduce_covered(
     )
 
 
-def _reduce_blocks(tokens: int, heads: int, n: int) -> tuple[int, int]:
-    # (BLOCK_T, BLOCK_N): the most programs that still fit one wave of the GPU.
-    for block_n in (32, 64):
+def _reduce_block_n(tokens: int, heads: int, n: int) -> int:
+    # A token a program: the narrowest value block whose programs still fit one
+    # wave of the GPU.
+    blocks = [b for b in (32, 64, 128) if n % b == 0]
+    for block_n in blocks:
         if heads * tokens * (n // block_n) <= 256:
-            return 1, block_n
-    return 2, 64
+            return block_n
+    return blocks[-1]
 
 
 def mla_reduce_v_absorb(
@@ -269,14 +268,16 @@ def mla_reduce_v_absorb(
     has_gate = gate is not None
     if has_gate:
         assert gate_covered(gate, T, H, N)
-    block_t, block_n = _reduce_blocks(T, H, N)
-    _reduce_v_absorb_kernel[(H, N // block_n, triton.cdiv(T, block_t))](
+    block_n = _reduce_block_n(T, H, N)
+    # MI355X, K=512, 1-15 rows (cold L2): one K block, its loads all in flight,
+    # beats 64/128/256-wide blocks by 0.4-15 us.
+    block_k = next(b for b in (512, 256, 128, 64) if K % b == 0)
+    _reduce_v_absorb_kernel[(H, N // block_n, T)](
         lse_partial,
         acc_partial,
         w_vc,
         out,
         gate if has_gate else out,
-        T,
         *w_vc.stride(),
         out.stride(0),
         out.stride(1),
@@ -287,9 +288,8 @@ def mla_reduce_v_absorb(
         H_PADDED=h_padded,
         K=K,
         N=N,
-        BLOCK_T=block_t,
         BLOCK_N=block_n,
-        BLOCK_K=64,
+        BLOCK_K=block_k,
         HAS_GATE=has_gate,
     )
     return out
