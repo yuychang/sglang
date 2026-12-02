@@ -266,11 +266,14 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
                 # srt's blocks a row
                 64 if rows <= 8 else 32,
             )
+            self._check_set(ref, c["lengths"], page_table_1, legacy)
             for r, n in enumerate(c["lengths"].tolist()):
                 if n > TOPK:
                     top = torch.topk(ref[r, :n], TOPK + 1).values
                     if top[-2] == top[-1]:
-                        continue  # a tie at the threshold: either set is right
+                        # which keys equal to the 2048th value fill the row is
+                        # not defined; both sets were checked against torch.topk
+                        continue
                 self.assertTrue(
                     torch.equal(out[r].sort().values, legacy[r].sort().values),
                     f"case {seed} row {r}: differs from topk_from_logits",

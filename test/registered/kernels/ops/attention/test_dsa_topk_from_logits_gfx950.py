@@ -2,6 +2,7 @@
 indexer's decode / verify logits, against torch.topk's set and the legacy fused
 kernel it replaces."""
 
+import itertools
 import unittest
 
 import torch
@@ -109,11 +110,14 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
             [397_000 - 7 + i for i in range(8)] + [120_000 - 7 + i for i in range(8)],
             [MAX_COLS],
         ]
-        for seed, lens in enumerate(cases):
+        for (seed, lens), fp16 in itertools.product(enumerate(cases), (False, True)):
             rows = len(lens)
             width = max(lens)
             torch.manual_seed(seed)
             logits = torch.randn(rows, width, device="cuda")
+            if fp16:
+                # fp16 values: keys equal to the 2048th value straddle the cutoff
+                logits = logits.half().float()
             lengths = torch.tensor(lens, dtype=torch.int32, device="cuda")
             for r, n in enumerate(lens):
                 # past a row's length: never read, so never selected
@@ -130,8 +134,17 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
                 topk=TOPK,
                 row_starts=None,
             )
-            # no ties in randn rows: the set is unique, so the slots must agree
-            self.assertTrue(torch.equal(out.sort(1).values, legacy.sort(1).values))
+            self._check_set(logits, lengths, tables, legacy)
+            # Which keys equal to the 2048th value fill a row is not defined:
+            # legacy takes them in arrival order, a different subset run to run.
+            # Rows without such a tie must match it slot for slot.
+            for r, n in enumerate(lens):
+                top = torch.topk(logits[r, :n], TOPK + 1).values
+                if top[-2] != top[-1]:
+                    self.assertTrue(
+                        torch.equal(out[r].sort().values, legacy[r].sort().values),
+                        f"case {seed} fp16 {fp16} row {r}: differs from legacy",
+                    )
 
     def test_short_rows_emit_every_position(self):
         lens = [0, 1, 2047, 2048, 2049, 70_000]
