@@ -540,14 +540,13 @@ def fp4_request_rows(
     return tables, starts
 
 
-# Rows the one-launch FP4 top-k takes: all of a row's blocks must be co-resident,
-# and 16 rows x 32 blocks fill two blocks per CU.
+# Rows the gfx950 FP4 decode top-k takes: one or two 8-row verify requests.
 _FP4_TOPK_MAX_ROWS = 16
 
 
 class Fp4TopkWorkspace(msgspec.Struct, frozen=True):
-    """The one-launch FP4 top-k's scratch for _FP4_TOPK_MAX_ROWS rows of up to
-    max_cols logits, shared by every layer."""
+    """The gfx950 FP4 decode top-k's scratch for _FP4_TOPK_MAX_ROWS rows of up
+    to max_cols logits, shared by every layer."""
 
     ghist: torch.Tensor
     cursor: torch.Tensor
@@ -561,7 +560,7 @@ _FP4_TOPK_WORKSPACES: Dict[int, Fp4TopkWorkspace] = {}
 
 
 def fp4_topk_workspace(indexer, config) -> Optional[Fp4TopkWorkspace]:
-    """The gfx950 one-launch top-k's workspace, allocated before the pools are
+    """The gfx950 decode top-k's workspace, allocated before the pools are
     sized, or None where it does not run."""
     from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits as hip_logits
     from sglang.kernels.ops.attention.dsa.hip_gfx950 import loader
@@ -602,7 +601,7 @@ def fp4_topk_workspace(indexer, config) -> Optional[Fp4TopkWorkspace]:
             scored_ghist=scored_ghist,
         )
         _FP4_TOPK_WORKSPACES[device] = workspace
-        print_info_once("DSA indexer: gfx950 one-launch FP4 decode top-k")
+        print_info_once("DSA indexer: gfx950 FP4 decode top-k")
     return workspace
 
 
@@ -640,9 +639,9 @@ def _fp4_topk_page_table_1(
 def fp4_decode_topk(
     indexer, forward_batch, metadata, logits: torch.Tensor, row_ends: torch.Tensor
 ) -> Optional[torch.Tensor]:
-    """metadata.topk_transform's slots for a DCP1 decode / verify batch from one
-    gfx950 launch instead of the legacy fused kernel's memset and four, or None
-    where that kernel runs."""
+    """metadata.topk_transform's slots for a DCP1 decode / verify batch from the
+    gfx950 histogram and selection launches instead of the legacy fused kernel's
+    memset and four, or None where that kernel runs."""
     from sglang.kernels.ops.attention.dsa.hip_gfx950 import topk as hip_topk
 
     rows, width = logits.shape

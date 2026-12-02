@@ -129,8 +129,7 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
         cls.cand_val = torch.empty((rows, MAX_COLS), dtype=torch.float32, device="cuda")
 
     def _assert_workspace_zero(self):
-        # zero in, zero out: a stale count corrupts the next call, a stale
-        # arrival counter hangs its barrier
+        # zero in, zero out: a stale count corrupts the next call
         torch.cuda.synchronize()
         self.assertEqual(int(self.ghist.count_nonzero()), 0)
         self.assertEqual(int(self.cursor.count_nonzero()), 0)
@@ -235,7 +234,7 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
                 )
             self.ghist.zero_()
 
-    def test_topk_is_the_torch_topk_set_and_the_one_launch_kernels(self):
+    def test_topk_is_the_torch_topk_set_and_topk_from_logits(self):
         cases = [
             (8, [366_000]),
             (8, [397_000, 120_000]),
@@ -263,7 +262,7 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
                 self.cursor,
                 self.cand_idx,
                 self.cand_val,
-                # srt's blocks a row: all of them must be co-resident
+                # srt's blocks a row
                 64 if rows <= 8 else 32,
             )
             for r, n in enumerate(c["lengths"].tolist()):
@@ -287,8 +286,8 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
 
     def test_crowded_threshold_bin_selects_the_torch_topk_set(self):
         """Over 2048 distinct keys in the threshold bin, as one layer's decode
-        scores cluster: the row's blocks split the bin on the next key bits
-        before the scan, so its refinement stays in LDS."""
+        scores cluster: a second launch splits the bin on the next key bits, so
+        its refinement stays in LDS."""
         hist_bits = self.loader.FP4_LOGITS_HIST_BITS
         bins = 1 << hist_bits
         lens = [337_128 - 7 + i for i in range(8)]

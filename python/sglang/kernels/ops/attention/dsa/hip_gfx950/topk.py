@@ -1,12 +1,12 @@
-"""Top-2048 + page-table transform of DSA index logits in one launch (gfx950).
+"""Top-2048 + page-table transform of DSA index logits (gfx950): the rows'
+histograms, then the selection from them, without a memset.
 
 Covers fp32 [rows, width] logits from any scorer, row r mapped through
-page-table row r, with rows x blocks_per_row co-resident; the caller sizes
-blocks_per_row. Rows up to 2048 long emit positions 0..len-1, longer rows the
-exact top-2048 set: every key above the 2048th largest value and as many of
-the keys equal to it as fill the row, picked arbitrarily. Both are mapped
-through the table, padded with -1 and unsorted. Columns at or past a row's
-length are never read.
+page-table row r, blocks_per_row blocks a row. Rows up to 2048 long emit
+positions 0..len-1, longer rows the exact top-2048 set: every key above the
+2048th largest value and as many of the keys equal to it as fill the row,
+picked arbitrarily. Both are mapped through the table, padded with -1 and
+unsorted. Columns at or past a row's length are never read.
 """
 
 from __future__ import annotations

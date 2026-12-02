@@ -1,6 +1,6 @@
-"""topk_from_logits (gfx950): the one-launch top-2048 + page_table_1 transform of
-the FP4 DSA indexer's decode / verify logits, against torch.topk's set and the
-legacy fused kernel it replaces."""
+"""topk_from_logits (gfx950): the top-2048 + page_table_1 transform of the FP4 DSA
+indexer's decode / verify logits, against torch.topk's set and the legacy fused
+kernel it replaces."""
 
 import unittest
 
@@ -60,8 +60,7 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
             blocks_per_row,
         )
         torch.cuda.synchronize()
-        # zero in, zero out: a stale count corrupts the next call, a stale
-        # arrival counter hangs its barrier
+        # zero in, zero out: a stale count corrupts the next call
         self.assertEqual(int(self.ghist.count_nonzero()), 0)
         self.assertEqual(int(self.cursor.count_nonzero()), 0)
         return out
@@ -158,8 +157,8 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
 
     def test_crowded_threshold_bin_selects_the_torch_topk_set(self):
         """Over 2048 distinct keys in the threshold's fp16 bin, as one layer's
-        decode scores cluster: the row's blocks split the bin on the next key
-        bits before the scan, so its refinement stays in LDS."""
+        decode scores cluster: a second launch splits the bin on the next key
+        bits, so its refinement stays in LDS."""
         lens = [337_128 - 7 + i for i in range(8)]
         rows, width = len(lens), max(lens)
         torch.manual_seed(13)
@@ -172,6 +171,18 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
             logits[r, n:] = float("inf")
         tables = self._tables(rows, width, 13)
         out = self._run(logits, lengths, tables, 64)
+        self._check_set(logits, lengths, tables, out)
+
+    def test_more_blocks_than_the_device_holds_at_once(self):
+        """No block waits for another of its launch to start, so a grid the
+        device cannot hold at once still finishes, crowded rows included."""
+        rows, n = 16, 300_000
+        torch.manual_seed(17)
+        logits = torch.randn(rows, n, device="cuda")
+        logits[0::2] = 64.0 + 64.0 * torch.rand(rows // 2, n, device="cuda")
+        lengths = torch.full((rows,), n, dtype=torch.int32, device="cuda")
+        tables = self._tables(rows, n, 17)
+        out = self._run(logits, lengths, tables, 1024)
         self._check_set(logits, lengths, tables, out)
 
     def test_masked_keys_fill_the_row_last(self):

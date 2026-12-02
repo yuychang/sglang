@@ -122,7 +122,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             self.assertEqual(hardware.called, reaches_hardware_check)
 
     def test_fp4_decode_topk_runs_only_in_place_of_the_legacy_fused_kernel(self):
-        """The one-launch top-k reads page_table_1 row r for logits row r and
+        """The gfx950 top-k reads page_table_1 row r for logits row r and
         returns transformed slots: what the legacy fused PAGED transform returns
         for decode and verify, whose cu_seqlens_q is an arange, and nothing else
         (draft-extend rows, unfused or v2 top-k, oversized batches)."""
@@ -222,7 +222,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
         self.assertEqual(len(calls), 2)
 
     def test_fp4_decode_scored_topk_takes_only_8_row_verify_requests(self):
-        """The gfx950 FP4 scorer stands in for FlyDSL's logits and the one-launch
+        """The gfx950 FP4 scorer stands in for FlyDSL's logits and the gfx950
         top-k for one or two 8-row verify requests on fp32 weights, where nothing
         rewrites the logits after scoring (its histogram counts them as scored)."""
         from sglang.kernels.ops.attention.dsa import fp4_index_hip
