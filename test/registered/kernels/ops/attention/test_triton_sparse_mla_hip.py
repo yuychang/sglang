@@ -281,7 +281,7 @@ def _gated_absorb_reference(latent, w_vc, gate):
 
 
 def _gate_reference(y, gate):
-    return (y.view(gate.shape) * torch.sigmoid(gate)).view(y.shape)
+    return (y.reshape(gate.shape) * torch.sigmoid(gate)).view(y.shape)
 
 
 @pytest.mark.parametrize("gated", [False, True])
