@@ -78,6 +78,7 @@ def fp4_paged_mqa_topk(
     [>=rows, 32] int32 must be zero on entry and are left zero; cand_idx int32
     and cand_val fp32 are [>=rows, >=max_seq_len] scratch.
     """
+    loader.require_gfx950()
     rows = query.shape[0]
     out = torch.empty((rows, TOPK), dtype=torch.int32, device=payload.device)
     if rows == 0:

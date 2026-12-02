@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Optional, Tuple
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
 
 if TYPE_CHECKING:
@@ -25,6 +26,16 @@ LOGITS_BLOCKS_PER_ROW = 48
 TOPK_G = 64
 # fp4_mqa_logits.cuh's histogram, and the topk_transform.cuh build that reads it
 FP4_LOGITS_HIST_BITS = 10
+
+
+def require_gfx950() -> None:
+    """Raise off gfx950. The kernels are raw gfx950 (CDNA4 MFMA, wave64), which
+    the kernel registry's HIP capability cannot express, so the registered entry
+    points check before they build or launch anything."""
+    hip = current_arch().hip
+    arch = "no HIP device" if hip is None else hip.gcn_arch
+    if arch != "gfx950":
+        raise RuntimeError(f"gfx950-only DSA kernel, got {arch}")
 
 
 @cache_once

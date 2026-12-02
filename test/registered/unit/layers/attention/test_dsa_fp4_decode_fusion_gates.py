@@ -364,6 +364,33 @@ class TestFp4DecodeTopkGate(CustomTestCase):
                 self.assertIsNone(run(**case), case)
         self.assertEqual(len(calls), 2)
 
+    def test_gfx950_topk_entry_points_refuse_other_devices(self):
+        """The kernel registry lists them as HIP, all it can say, so each entry
+        point refuses another device before it builds or launches anything."""
+        from sglang.kernels.ops.attention.dsa.hip_gfx950 import (
+            fp4_logits,
+            loader,
+            topk,
+        )
+
+        x = torch.zeros(8, 4)
+        for hip in (None, SimpleNamespace(gcn_arch="gfx942")):
+            with (
+                patch.object(
+                    loader, "current_arch", return_value=SimpleNamespace(hip=hip)
+                ),
+                patch.object(loader, "topk_module") as topk_module,
+                patch.object(loader, "fp4_logits_module") as fp4_logits_module,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "gfx950-only"):
+                    topk.topk_from_logits(x, x, x, x, x, x, x, 64)
+                with self.assertRaisesRegex(RuntimeError, "gfx950-only"):
+                    fp4_logits.fp4_paged_mqa_topk(
+                        SimpleNamespace(shape=(8,)), x, x, x, x, x, x, 4, x, x, x, x, x
+                    )
+            topk_module.assert_not_called()
+            fp4_logits_module.assert_not_called()
+
     def test_fp4_topk_lanes_give_each_stream_its_own_workspace(self):
         """No two streams share a workspace: the reserved ones go to the first
         two streams to launch (capturing or not), a third gets its own, and a

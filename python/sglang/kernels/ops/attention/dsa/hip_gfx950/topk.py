@@ -35,6 +35,7 @@ def topk_from_logits(
     [>=rows, 32] int32 must be zero on entry and are left zero. cand_idx int32
     and cand_val fp32 are contiguous [>=rows, cap] scratch, cap at least a row's
     width: a threshold bin may hold every key of a row."""
+    loader.require_gfx950()
     rows = logits.shape[0]
     out = torch.empty((rows, TOPK), dtype=torch.int32, device=logits.device)
     if rows == 0:

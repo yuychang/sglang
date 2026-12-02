@@ -299,7 +299,8 @@ for _mod, _fn, _backend, _device in [
         )
     )
 del _mod, _fn, _backend, _device
-# Called from srt's FP4 DSA indexer, whose workspace exists only on gfx950.
+# gfx950 only, which the HIP capability cannot express: the entry point raises
+# on any other device (hip_gfx950.loader.require_gfx950).
 register_kernel(
     KernelSpec(
         op="attention.dsa_topk_from_logits_gfx950",
@@ -308,7 +309,7 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.HIP}),
     )
 )
-# Called from srt's FP4 DSA indexer, whose workspace exists only on gfx950.
+# gfx950 only, as dsa_topk_from_logits_gfx950.
 register_kernel(
     KernelSpec(
         op="attention.dsa_fp4_paged_mqa_topk_gfx950",
