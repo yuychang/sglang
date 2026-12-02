@@ -24,10 +24,6 @@ def _skip_reason():
     arch = str(torch.cuda.get_device_properties(0).gcnArchName).split(":")[0]
     if arch != "gfx950":
         return f"gfx950-only kernel, got {arch}"
-    from sglang.kernels.ops.attention.dsa.hip_gfx950 import loader
-
-    if loader.topk_module_or_none() is None:
-        return "gfx950 DSA top-k failed to build"
     return None
 
 
@@ -38,8 +34,10 @@ SKIP = _skip_reason()
 class TestTopkFromLogitsGfx950(CustomTestCase):
     @classmethod
     def setUpClass(cls):
-        from sglang.kernels.ops.attention.dsa.hip_gfx950 import topk
+        from sglang.kernels.ops.attention.dsa.hip_gfx950 import loader, topk
 
+        # on gfx950 a build failure fails the suite rather than skipping it
+        loader.topk_module()
         cls.topk = topk
         rows = 16
         cls.ghist = torch.zeros(

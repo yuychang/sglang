@@ -25,10 +25,6 @@ def _skip_reason():
     arch = str(torch.cuda.get_device_properties(0).gcnArchName).split(":")[0]
     if arch != "gfx950":
         return f"gfx950-only kernel, got {arch}"
-    from sglang.kernels.ops.attention.dsa.hip_gfx950 import loader
-
-    if loader.fp4_logits_modules_or_none() is None:
-        return "gfx950 FP4 DSA scorer failed to build"
     try:
         from aiter.ops.flydsl.kernels.mqa_logits import (  # noqa: F401
             pa_mqa_logits_fp4_rowgroup,
@@ -119,6 +115,9 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
     def setUpClass(cls):
         from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits, loader, topk
 
+        # on gfx950 a build failure fails the suite rather than skipping it
+        loader.fp4_logits_module()
+        loader.topk_module(loader.FP4_LOGITS_HIST_BITS)
         cls.fp4_logits, cls.loader, cls.topk = fp4_logits, loader, topk
         rows = 16
         cls.ghist = torch.zeros(
