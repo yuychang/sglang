@@ -142,20 +142,28 @@ def _reduce_v_absorb_kernel(
     )
 
 
+def weight_covered(w_vc: torch.Tensor, heads: int, k: int) -> bool:
+    """Whether both kernels' tiles, 64 deep and 32 wide, cover a bf16 w_vc
+    [heads, k, N] (any strides)."""
+    return (
+        w_vc.dtype == torch.bfloat16
+        and w_vc.dim() == 3
+        and w_vc.shape[:2] == (heads, k)
+        and k % 64 == 0
+        and w_vc.shape[2] % 32 == 0
+    )
+
+
 def covered(attn_output: torch.Tensor, w_vc: torch.Tensor) -> bool:
     return (
         attn_output.dim() == 3
         and attn_output.dtype == torch.bfloat16
         and attn_output.stride(-1) == 1
         and 0 < attn_output.shape[0] <= MAX_TOKENS
-        and w_vc.dtype == torch.bfloat16
+        and weight_covered(w_vc, *attn_output.shape[1:])
         # a unit-stride K or N axis keeps the weight loads coalesced; DeepSeek-style
         # loaders keep w_vc as a transpose, with K unit-stride
         and (w_vc.stride(1) == 1 or w_vc.stride(2) == 1)
-        and w_vc.shape[0] == attn_output.shape[1]
-        and w_vc.shape[1] == attn_output.shape[2]
-        and w_vc.shape[1] % 64 == 0
-        and w_vc.shape[2] % 32 == 0
     )
 
 
@@ -222,16 +230,13 @@ def reduce_covered(
     if acc_partial.dim() != 4 or w_vc.dim() != 3 or out.dim() != 3:
         return False
     T, _, h_padded, K = acc_partial.shape
-    N = w_vc.shape[2]
     return (
-        acc_partial.dtype == w_vc.dtype == out.dtype == torch.bfloat16
+        acc_partial.dtype == out.dtype == torch.bfloat16
         and acc_partial.is_contiguous()
         and 0 < T <= REDUCE_MAX_TOKENS
         and heads <= h_padded
-        and w_vc.shape[:2] == (heads, K)
-        and K % 64 == 0
-        and N % 32 == 0
-        and out.shape == (T, heads, N)
+        and weight_covered(w_vc, heads, K)
+        and out.shape == (T, heads, w_vc.shape[2])
         and out.stride(-1) == 1
     )
 

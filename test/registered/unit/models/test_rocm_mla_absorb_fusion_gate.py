@@ -385,6 +385,7 @@ class TestMlaValueProjectionRequest(CustomTestCase):
             ).transpose(1, 2),
             w_scale=1.0,
             num_local_heads=self._HEADS,
+            kv_lora_rank=512,
             kv_b_proj=SimpleNamespace(set_lora=False),
             o_proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
             g_proj=g_proj,
@@ -433,6 +434,48 @@ class TestMlaValueProjectionRequest(CustomTestCase):
         self.assertIsNone(request.gate)
         self.assertIs(attn._gate_hidden_states, hidden)
         self.assertEqual(g_proj.call_count, 0)
+
+    def test_no_request_for_weights_the_tiles_do_not_cover(self):
+        """A v_head_dim not a multiple of 32, a kv_lora_rank not a multiple of 64,
+        or a w_vc not shaped like the latent makes no request, before it can take
+        the gate: rocm_absorb_v_bmm's bmm and the o_proj wrapper's gate run."""
+        heads = self._HEADS
+        for rank, k, v_dim in ((512, 512, 48), (96, 96, 128), (256, 512, 128)):
+            w_vc = torch.empty(heads, v_dim, k, dtype=torch.bfloat16).transpose(1, 2)
+            gate = torch.randn(self._ROWS, heads * v_dim).bfloat16()
+            attn = self._attn(mono_gate=gate, w_vc=w_vc, kv_lora_rank=rank)
+            hidden = attn._gate_hidden_states
+            self.assertIsNone(self._request(attn), (rank, k, v_dim))
+            self.assertIs(attn._gate_hidden_states, hidden)
+
+    def test_finish_without_the_absorb_runs_the_bmm_and_the_gate_it_took(self):
+        """A latent mla_v_absorb does not take (fp32 here) gets the bmm and the
+        gate the request took, as rocm_absorb_v_bmm and the o_proj wrapper would
+        have applied them."""
+        from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
+
+        rows, heads, k, v_dim = self._ROWS, self._HEADS, 512, self._V_DIM
+        torch.manual_seed(0)
+        w_vc = torch.randn(heads, v_dim, k).bfloat16().transpose(1, 2)
+        attn = SimpleNamespace(
+            num_local_heads=heads,
+            kv_lora_rank=k,
+            o_proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
+        )
+        latent = torch.randn(rows, heads * k)
+        absorbed = torch.bmm(
+            latent.view(rows, heads, k).bfloat16().transpose(0, 1), w_vc
+        )
+        absorbed = absorbed.transpose(0, 1).flatten(1, 2)
+        for gate in (None, torch.randn(rows, heads * v_dim).bfloat16()):
+            request = _vab.MlaValueProjection(
+                weight=w_vc,
+                out=torch.empty(rows, heads, v_dim, dtype=torch.bfloat16),
+                gate=gate,
+            )
+            got = forward_mla_rocm._finish_mla_value_projection(attn, latent, request)
+            want = absorbed if gate is None else absorbed * torch.sigmoid(gate)
+            self.assertTrue(torch.equal(got, want))
 
 
 class _AbsorbedMqa(_Mqa):

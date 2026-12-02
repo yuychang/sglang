@@ -501,7 +501,9 @@ def _mla_value_projection(
         and attn.dcp_size == 1
         and 0 < rows <= _vab.REDUCE_MAX_TOKENS
         and not attn.use_deep_gemm_bmm
-        and attn.w_vc.dtype == torch.bfloat16
+        # before the request takes the gate: shapes the kernels' tiles do not
+        # cover stay on rocm_absorb_v_bmm's bmm and the o_proj wrapper's gate
+        and _vab.weight_covered(attn.w_vc, attn.num_local_heads, attn.kv_lora_rank)
         and isinstance(attn.w_scale, (int, float))
         and attn.w_scale == 1.0
         and not is_in_tc_piecewise_cuda_graph()
@@ -538,16 +540,21 @@ def _finish_mla_value_projection(
     v absorb (and the gate the request took) itself when attention did not."""
     from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
 
+    out, gate = value_projection.out, value_projection.gate
     if not value_projection.projected:
         latent = attn_output.view(-1, attn.num_local_heads, attn.kv_lora_rank)
-        assert _vab.covered(latent, value_projection.weight)
-        _vab.mla_v_absorb(
-            latent,
-            value_projection.weight,
-            value_projection.out,
-            gate=value_projection.gate,
-        )
-    return _absorbed_v_to_o_proj_input(attn, value_projection.out)
+        if _vab.covered(latent, value_projection.weight):
+            _vab.mla_v_absorb(latent, value_projection.weight, out, gate=gate)
+        else:
+            torch.bmm(
+                latent.to(torch.bfloat16).transpose(0, 1),
+                value_projection.weight,
+                out=out.transpose(0, 1),
+            )
+            if gate is not None:
+                # the o_proj wrapper's x * sigmoid(gate), which the request took
+                out.mul_(torch.sigmoid(gate).view_as(out))
+    return _absorbed_v_to_o_proj_input(attn, out)
 
 
 def _indexer_front_mla_rows(
