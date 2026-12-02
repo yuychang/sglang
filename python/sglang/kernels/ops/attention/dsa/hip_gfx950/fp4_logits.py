@@ -1,0 +1,104 @@
+"""Top-2048 + page-table transform of the FP4 DSA indexer's paged MQA logits
+(gfx950), in two launches: fp4_mqa_logits.cuh scores the keys and bins the
+scores, then topk_transform.cuh selects from that histogram.
+
+The logits are bit-identical to AITER FlyDSL's pa_mqa_logits_fp4_rowgroup, and
+the selection follows topk_from_logits (topk.py): rows up to 2048 long emit
+positions 0..len-1, longer rows the exact top-2048 set, both mapped through
+page_table_1, padded with -1 and unsorted.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import torch
+
+from sglang.kernels.ops.attention.dsa.hip_gfx950 import loader
+from sglang.kernels.ops.attention.dsa.hip_gfx950.topk import TOPK
+
+if TYPE_CHECKING:
+    from sglang.kernels.ops.attention.dsa.fp4_index_hip import Fp4IndexQuery
+
+# A row's histogram is HIST_COPIES histograms, scorer block b adding into copy
+# b % HIST_COPIES: a row's blocks all flush the same bins at about one time.
+HIST_COPIES = 4
+MAX_ROWS_PER_SEQ = 8
+# one block a CU, shared out between the requests
+SCORER_BLOCKS = 256
+TOPK_BLOCKS_PER_ROW = 64
+
+
+def fp4_paged_mqa_topk(
+    query: Fp4IndexQuery,
+    weights: torch.Tensor,
+    payload: torch.Tensor,
+    scale: torch.Tensor,
+    block_tables: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    row_ends: torch.Tensor,
+    max_seq_len: int,
+    page_table_1: torch.Tensor,
+    ghist: torch.Tensor,
+    cursor: torch.Tensor,
+    cand_idx: torch.Tensor,
+    cand_val: torch.Tensor,
+) -> torch.Tensor:
+    """[rows, 2048] int32 page_table_1 slots of each row's top-2048 keys.
+
+    The scorer arguments are fp4_index_hip.fp4_paged_mqa_logits's: payload
+    [pages, 4096] and scale [pages, 256] uint8, weights [rows, 32] fp32, and
+    request s owning block-table row s and the rows_per_seq <= 8 query rows from
+    query_start_loc[s], the same count for every request. Row r is mapped
+    through page_table_1 row r. ghist [>=rows, hist_stride()] and cursor
+    [>=rows, 32] int32 must be zero on entry and are left zero; cand_idx int32
+    and cand_val fp32 are [>=rows, >=max_seq_len] scratch.
+    """
+    rows = query.shape[0]
+    out = torch.empty((rows, TOPK), dtype=torch.int32, device=payload.device)
+    if rows == 0:
+        return out
+    seqs = block_tables.shape[0]
+    rows_per_seq = rows // seqs
+    if rows_per_seq * seqs != rows or rows_per_seq > MAX_ROWS_PER_SEQ:
+        raise ValueError(
+            f"{rows} rows over {seqs} requests: need the same 1..8 rows a request"
+        )
+    logits = torch.empty(
+        (rows, max_seq_len), dtype=torch.float32, device=payload.device
+    )
+    loader.fp4_logits_module().fp4_logits_hist(
+        query.payload,
+        query.scale.view(rows, -1),
+        weights,
+        payload,
+        scale,
+        block_tables,
+        query_start_loc,
+        row_ends,
+        logits,
+        ghist[:rows],
+        # the top-k reads a row up to its page_table_1 width, and the histogram
+        # must count exactly the keys it reads
+        min(max_seq_len, page_table_1.stride(0)),
+        rows_per_seq,
+        max(1, SCORER_BLOCKS // seqs),
+    )
+    loader.topk_module(loader.FP4_LOGITS_HIST_BITS).topk_transform(
+        logits,
+        row_ends,
+        page_table_1,
+        out,
+        ghist[:rows],
+        cursor[:rows],
+        cand_idx[:rows],
+        cand_val[:rows],
+        TOPK_BLOCKS_PER_ROW,
+        1,
+    )
+    return out
+
+
+def hist_stride() -> int:
+    """The ghist row stride: HIST_COPIES histograms of the compiled width."""
+    return HIST_COPIES * loader.topk_module(loader.FP4_LOGITS_HIST_BITS).hist_stride()

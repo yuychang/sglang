@@ -553,6 +553,8 @@ class Fp4TopkWorkspace(msgspec.Struct, frozen=True):
     cursor: torch.Tensor
     cand_idx: torch.Tensor
     cand_val: torch.Tensor
+    # the gfx950 FP4 scorer's histograms, None where it did not build
+    scored_ghist: Optional[torch.Tensor] = None
 
 
 _FP4_TOPK_WORKSPACES: Dict[int, Fp4TopkWorkspace] = {}
@@ -561,6 +563,7 @@ _FP4_TOPK_WORKSPACES: Dict[int, Fp4TopkWorkspace] = {}
 def fp4_topk_workspace(indexer, config) -> Optional[Fp4TopkWorkspace]:
     """The gfx950 one-launch top-k's workspace, allocated before the pools are
     sized, or None where it does not run."""
+    from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits as hip_logits
     from sglang.kernels.ops.attention.dsa.hip_gfx950 import loader
     from sglang.kernels.ops.attention.dsa.hip_gfx950 import topk as hip_topk
     from sglang.srt.layers.attention.dsa.gfx950_fused_indexer import (
@@ -583,6 +586,12 @@ def fp4_topk_workspace(indexer, config) -> Optional[Fp4TopkWorkspace]:
         width = get_req_to_token_row_width(config.max_position_embeddings)
         max_cols = (-(-width // 64) + 4) * 64
         rows = _FP4_TOPK_MAX_ROWS
+        scored_ghist = None
+        if loader.fp4_logits_modules_or_none() is not None:
+            scored_ghist = torch.zeros(
+                (rows, hip_logits.hist_stride()), dtype=torch.int32, device=device
+            )
+            print_info_once("DSA indexer: gfx950 FP4 scorer for 8-row verify")
         workspace = Fp4TopkWorkspace(
             ghist=torch.zeros(
                 (rows, hip_topk.hist_stride()), dtype=torch.int32, device=device
@@ -590,19 +599,18 @@ def fp4_topk_workspace(indexer, config) -> Optional[Fp4TopkWorkspace]:
             cursor=torch.zeros((rows, 32), dtype=torch.int32, device=device),
             cand_idx=torch.empty((rows, max_cols), dtype=torch.int32, device=device),
             cand_val=torch.empty((rows, max_cols), dtype=torch.float32, device=device),
+            scored_ghist=scored_ghist,
         )
         _FP4_TOPK_WORKSPACES[device] = workspace
         print_info_once("DSA indexer: gfx950 one-launch FP4 decode top-k")
     return workspace
 
 
-def fp4_decode_topk(
-    indexer, forward_batch, metadata, logits: torch.Tensor, row_ends: torch.Tensor
+def _fp4_topk_page_table_1(
+    indexer, forward_batch, metadata, rows: int, width: int
 ) -> Optional[torch.Tensor]:
-    """metadata.topk_transform's slots for a DCP1 decode / verify batch from one
-    gfx950 launch instead of the legacy fused kernel's memset and four, or None
-    where that kernel runs."""
-    from sglang.kernels.ops.attention.dsa.hip_gfx950 import topk as hip_topk
+    """page_table_1 where a gfx950 top-k may stand in for metadata.topk_transform
+    on a DCP1 batch of rows x width logits, else None."""
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 
     workspace = indexer._fp4_topk
@@ -620,13 +628,28 @@ def fp4_decode_topk(
         return None
     # decode and verify map row r to page_table_1 row r (cu_seqlens_q is an arange)
     page_table_1 = metadata.get_page_table_1()
-    rows, width = logits.shape
     if page_table_1 is None or page_table_1.shape[0] < rows:
         return None
     if not 1 <= rows <= workspace.ghist.shape[0]:
         return None
     if width > workspace.cand_idx.shape[1]:
         return None
+    return page_table_1
+
+
+def fp4_decode_topk(
+    indexer, forward_batch, metadata, logits: torch.Tensor, row_ends: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """metadata.topk_transform's slots for a DCP1 decode / verify batch from one
+    gfx950 launch instead of the legacy fused kernel's memset and four, or None
+    where that kernel runs."""
+    from sglang.kernels.ops.attention.dsa.hip_gfx950 import topk as hip_topk
+
+    rows, width = logits.shape
+    page_table_1 = _fp4_topk_page_table_1(indexer, forward_batch, metadata, rows, width)
+    if page_table_1 is None:
+        return None
+    workspace = indexer._fp4_topk
     return hip_topk.topk_from_logits(
         logits,
         row_ends,
@@ -637,6 +660,54 @@ def fp4_decode_topk(
         workspace.cand_val,
         # 512 blocks either way; 64 a row measured faster at 8 rows
         64 if rows <= 8 else 32,
+    )
+
+
+def fp4_decode_scored_topk(
+    indexer,
+    forward_batch,
+    metadata,
+    query,
+    weights: torch.Tensor,
+    buffers: Tuple[torch.Tensor, torch.Tensor],
+    request_tables: torch.Tensor,
+    query_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    width: int,
+) -> Optional[torch.Tensor]:
+    """metadata.topk_transform's slots for one or two 8-row verify requests from
+    the gfx950 FP4 scorer, whose histogram the top-k selects from, in place of
+    FlyDSL's logits and fp4_decode_topk; or None where those run."""
+    from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits as hip_logits
+
+    workspace = indexer._fp4_topk
+    if workspace is None or workspace.scored_ghist is None:
+        return None
+    # the histogram counts the scores before _mask_init_and_local_tokens
+    if indexer.num_init_tokens or indexer.num_local_tokens:
+        return None
+    # faster than FlyDSL's row-group kernel only for 8-row requests
+    rows, seqs = query.shape[0], request_tables.shape[0]
+    if seqs not in (1, 2) or rows != hip_logits.MAX_ROWS_PER_SEQ * seqs:
+        return None
+    if weights.dtype != torch.float32:
+        return None
+    page_table_1 = _fp4_topk_page_table_1(indexer, forward_batch, metadata, rows, width)
+    if page_table_1 is None:
+        return None
+    return hip_logits.fp4_paged_mqa_topk(
+        query,
+        weights,
+        *buffers,
+        request_tables,
+        query_starts,
+        row_ends,
+        width,
+        page_table_1,
+        workspace.scored_ghist,
+        workspace.cursor,
+        workspace.cand_idx,
+        workspace.cand_val,
     )
 
 

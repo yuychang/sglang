@@ -308,6 +308,15 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.HIP}),
     )
 )
+# Called from srt's FP4 DSA indexer, whose workspace exists only on gfx950.
+register_kernel(
+    KernelSpec(
+        op="attention.dsa_fp4_paged_mqa_topk_gfx950",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.dsa.hip_gfx950.fp4_logits:fp4_paged_mqa_topk",
+        capabilities=frozenset({CapabilityRequirement.HIP}),
+    )
+)
 # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
 register_kernel(
     KernelSpec(

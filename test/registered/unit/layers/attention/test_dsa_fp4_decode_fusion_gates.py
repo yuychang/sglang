@@ -221,6 +221,113 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             )
         self.assertEqual(len(calls), 2)
 
+    def test_fp4_decode_scored_topk_takes_only_8_row_verify_requests(self):
+        """The gfx950 FP4 scorer stands in for FlyDSL's logits and the one-launch
+        top-k for one or two 8-row verify requests on fp32 weights, where nothing
+        rewrites the logits after scoring (its histogram counts them as scored)."""
+        from sglang.kernels.ops.attention.dsa import fp4_index_hip
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+        from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+            DSATopKBackend,
+            TopkTransformMethod,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        width = 256
+        workspace = dsa_indexer_hip.Fp4TopkWorkspace(
+            ghist=torch.zeros(16, 1, dtype=torch.int32),
+            cursor=torch.zeros(16, 32, dtype=torch.int32),
+            cand_idx=torch.zeros(16, 512, dtype=torch.int32),
+            cand_val=torch.zeros(16, 512),
+            scored_ghist=torch.zeros(16, 1, dtype=torch.int32),
+        )
+        page_table_1 = torch.zeros(16, width, dtype=torch.int32)
+        buffers = (torch.zeros(1), torch.zeros(1))
+
+        def indexer(**changes):
+            fields = dict(_fp4_topk=workspace, num_init_tokens=0, num_local_tokens=0)
+            fields.update(changes)
+            return SimpleNamespace(**fields)
+
+        def meta(**changes):
+            fields = dict(
+                force_unfused_topk=False,
+                topk_transform_method=TopkTransformMethod.PAGED,
+                topk_backend=DSATopKBackend.SGL_KERNEL,
+                get_page_table_1=lambda: page_table_1,
+            )
+            fields.update(changes)
+            return SimpleNamespace(**fields)
+
+        def run(idx, mode, seqs, rows_per_seq=8, md=None, dtype=torch.float32):
+            rows = seqs * rows_per_seq
+            query = fp4_index_hip.Fp4IndexQuery(
+                payload=torch.zeros(rows, 32, 64, dtype=torch.uint8),
+                scale=torch.zeros(rows, 1, 4, 16, 4, dtype=torch.uint8),
+            )
+            return dsa_indexer_hip.fp4_decode_scored_topk(
+                idx,
+                SimpleNamespace(forward_mode=mode),
+                md if md is not None else meta(),
+                query,
+                torch.zeros(rows, 32, dtype=dtype),
+                buffers,
+                torch.zeros(seqs, 4, dtype=torch.int32),
+                torch.arange(0, rows + 1, rows_per_seq, dtype=torch.int32),
+                torch.full((rows,), width, dtype=torch.int32),
+                width,
+            )
+
+        calls = []
+
+        def fake_topk(*args):
+            calls.append(args)
+            return "slots"
+
+        verify = ForwardMode.TARGET_VERIFY
+        bare = dsa_indexer_hip.Fp4TopkWorkspace(
+            ghist=workspace.ghist,
+            cursor=workspace.cursor,
+            cand_idx=workspace.cand_idx,
+            cand_val=workspace.cand_val,
+        )
+        with (
+            envs.SGLANG_OPT_USE_TOPK_V2.override(False),
+            patch(
+                "sglang.kernels.ops.attention.dsa.hip_gfx950.fp4_logits.fp4_paged_mqa_topk",
+                side_effect=fake_topk,
+            ),
+        ):
+            for seqs in (1, 2):
+                self.assertEqual(run(indexer(), verify, seqs), "slots")
+            # FlyDSL's scorer inputs, then the top-k's page_table_1 and scratch
+            args = calls[-1]
+            self.assertIs(args[2], buffers[0])
+            self.assertIs(args[3], buffers[1])
+            self.assertEqual(args[7], width)
+            self.assertIs(args[8], page_table_1)
+            self.assertIs(args[9], workspace.scored_ghist)
+            self.assertIs(args[10], workspace.cursor)
+            declined = [
+                dict(idx=indexer(_fp4_topk=None), mode=verify, seqs=1),
+                dict(idx=indexer(_fp4_topk=bare), mode=verify, seqs=1),
+                dict(idx=indexer(num_init_tokens=1), mode=verify, seqs=1),
+                dict(idx=indexer(num_local_tokens=1), mode=verify, seqs=1),
+                # decode's one row a request, and verify batches it was not measured on
+                dict(idx=indexer(), mode=ForwardMode.DECODE, seqs=8, rows_per_seq=1),
+                dict(idx=indexer(), mode=verify, seqs=1, rows_per_seq=4),
+                dict(idx=indexer(), mode=verify, seqs=3),
+                dict(idx=indexer(), mode=verify, seqs=1, dtype=torch.bfloat16),
+                dict(idx=indexer(), mode=ForwardMode.DRAFT_EXTEND_V2, seqs=1),
+                dict(
+                    idx=indexer(), mode=verify, seqs=1, md=meta(force_unfused_topk=True)
+                ),
+            ]
+            for case in declined:
+                self.assertIsNone(run(**case), case)
+        self.assertEqual(len(calls), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
