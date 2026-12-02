@@ -154,16 +154,17 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
     def _check_set(self, logits, lengths, page_table, out):
         """Every key above the 2048th largest value, then keys equal to it up to
         2048; rows up to 2048 long exactly their positions; -1 after."""
-        inverse = torch.empty_like(page_table.view(-1), dtype=torch.int64)
-        inverse[page_table.view(-1).long()] = torch.arange(
-            page_table.numel(), device="cuda"
-        )
+        slots = page_table.reshape(-1).long()
+        # a slot's index in the table, and -1 (the last entry) for any other
+        inverse = torch.full((int(slots.max()) + 2,), -1, device="cuda")
+        inverse[slots] = torch.arange(slots.numel(), device="cuda")
         width = page_table.shape[1]
         for r, n in enumerate(lengths.tolist()):
             k = min(TOPK, n)
             got = out[r]
             self.assertTrue(bool((got[k:] == -1).all()), f"row {r}: padding")
-            flat = inverse[got[:k].long()]
+            idx = got[:k].long()
+            flat = inverse[torch.where((idx >= 0) & (idx < inverse.numel()), idx, -1)]
             self.assertTrue(bool((flat // width == r).all()), f"row {r}: table row")
             pos = flat % width
             self.assertEqual(int(pos.unique().numel()), k, f"row {r}: repeats")
@@ -275,6 +276,20 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
                     f"case {seed} row {r}: differs from topk_from_logits",
                 )
 
+    def test_page_table_view_bounds_scoring_and_selection(self):
+        """page_table_1 sliced from a wider table: the scorer bins and the top-k
+        selects only the keys below its width, not its row stride, and the two
+        agree (a key binned but never read would leave the histogram dirty)."""
+        c = _case(8, [200_000, 150_000], 25)
+        rows = c["lengths"].numel()
+        cut = 120_000
+        page_table_1 = _slot_table(rows, c["width"], 25)[:, :cut]
+        out = self._topk(c, page_table_1)
+        self._assert_workspace_zero()
+        self._check_set(
+            _flydsl_logits(c)[:, :cut], c["lengths"].clamp(max=cut), page_table_1, out
+        )
+
     def test_all_keys_equal(self):
         """Every key of a row ties: the threshold bin holds the whole row."""
         c = _case(8, [200_000, 90_000], 21, same_keys=True)
@@ -284,21 +299,23 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
         self._assert_workspace_zero()
         self._check_set(_flydsl_logits(c), c["lengths"], page_table_1, out)
 
-    def test_takes_exactly_the_head_counts_the_kernel_scores(self):
-        """srt dispatches by takes(): 16-, 48- and 64-head queries, which the
-        launcher rejects, go to FlyDSL instead."""
+    def test_takes_exactly_what_the_kernel_scores(self):
+        """srt dispatches by takes(): 16-, 48- and 64-head queries and weights off
+        16 bytes, which the launcher rejects, go to FlyDSL instead."""
         from sglang.kernels.ops.attention.dsa import fp4_index_hip
 
         c = _case(8, [5_000], 41)
         page_table_1 = _slot_table(8, c["width"], 41)
-        for heads in (16, 32, 48, 64):
+        misaligned = torch.zeros(8 * HEADS + 1, device="cuda")[1:].view(8, HEADS)
+        cases = [(h, torch.zeros(8, h, device="cuda")) for h in (16, 32, 48, 64)]
+        for heads, weights in cases + [(HEADS, misaligned)]:
             c["query"] = fp4_index_hip.Fp4IndexQuery(
                 payload=torch.zeros(8, heads, 64, dtype=torch.uint8, device="cuda"),
                 scale=c["query"].scale,
             )
-            c["weights"] = torch.zeros(8, heads, device="cuda")
-            takes = self.fp4_logits.takes(c["query"], c["weights"])
-            self.assertEqual(takes, heads == HEADS, heads)
+            c["weights"] = weights
+            takes = self.fp4_logits.takes(c["query"], weights)
+            self.assertEqual(takes, heads == HEADS and weights is not misaligned)
             if takes:
                 self._topk(c, page_table_1)
             else:

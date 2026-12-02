@@ -6,7 +6,9 @@ page-table row r, blocks_per_row blocks a row. Rows up to 2048 long emit
 positions 0..len-1, longer rows the exact top-2048 set: every key above the
 2048th largest value and as many of the keys equal to it as fill the row,
 picked arbitrarily. Both are mapped through the table, padded with -1 and
-unsorted. Columns at or past a row's length are never read.
+unsorted. A row ends at its length or at the narrower of the logits and the
+page-table views (in keys), never at a row stride; columns past that are never
+read. Either view may be strided and the logits need no alignment.
 """
 
 from __future__ import annotations
@@ -31,8 +33,8 @@ def topk_from_logits(
 ) -> torch.Tensor:
     """[rows, 2048] int32 slots. ghist [>=rows, hist_stride()] and cursor
     [>=rows, 32] int32 must be zero on entry and are left zero. cand_idx int32
-    and cand_val fp32 are [>=rows, cap] scratch; the set is exact while a
-    threshold bin fits in cap, so cap >= width always is."""
+    and cand_val fp32 are contiguous [>=rows, cap] scratch, cap at least a row's
+    width: a threshold bin may hold every key of a row."""
     rows = logits.shape[0]
     out = torch.empty((rows, TOPK), dtype=torch.int32, device=logits.device)
     if rows == 0:

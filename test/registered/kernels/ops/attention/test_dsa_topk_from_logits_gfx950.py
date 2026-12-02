@@ -75,16 +75,17 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
     def _check_set(self, logits, lengths, page_table, out):
         """Every key above the 2048th largest value, then keys equal to it up to
         2048; rows up to 2048 long exactly their positions; -1 after."""
-        inverse = torch.empty_like(page_table.view(-1), dtype=torch.int64)
-        inverse[page_table.view(-1).long()] = torch.arange(
-            page_table.numel(), device="cuda"
-        )
+        slots = page_table.reshape(-1).long()
+        # a slot's index in the table, and -1 (the last entry) for any other
+        inverse = torch.full((int(slots.max()) + 2,), -1, device="cuda")
+        inverse[slots] = torch.arange(slots.numel(), device="cuda")
         width = page_table.shape[1]
         for r, n in enumerate(lengths.tolist()):
             k = min(TOPK, n)
             got = out[r]
             self.assertTrue(bool((got[k:] == -1).all()), f"row {r}: padding")
-            flat = inverse[got[:k].long()]
+            idx = got[:k].long()
+            flat = inverse[torch.where((idx >= 0) & (idx < inverse.numel()), idx, -1)]
             self.assertTrue(bool((flat // width == r).all()), f"row {r}: table row")
             pos = flat % width
             self.assertEqual(int(pos.unique().numel()), k, f"row {r}: repeats")
@@ -184,6 +185,31 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
         tables = self._tables(rows, n, 17)
         out = self._run(logits, lengths, tables, 1024)
         self._check_set(logits, lengths, tables, out)
+
+    def test_views_select_what_their_contiguous_copies_do(self):
+        """Logits off a 16-byte boundary (base[:, 1:]) or with an odd row stride,
+        and a page table sliced from a wider one: a row ends at the narrower
+        view's width, never at a row stride, so the columns past either view
+        (+inf logits here) are never read."""
+        rows, n, extra = 8, 100_000, 4096
+        torch.manual_seed(23)
+        wide = self._tables(rows, n + extra, 23)
+        tables = wide[:, :n]
+        lengths = torch.full((rows,), n + extra, dtype=torch.int32, device="cuda")
+        for offset, base_cols in ((1, n + 4), (0, n + 3)):
+            base = torch.full((rows, base_cols), float("inf"), device="cuda")
+            logits = base[:, offset : offset + n]
+            logits.copy_(torch.randn(rows, n, device="cuda"))
+            for blocks_per_row in (32, 64):
+                out = self._run(logits, lengths, tables, blocks_per_row)
+                want = self._run(
+                    logits.contiguous(), lengths, tables.contiguous(), blocks_per_row
+                )
+                self.assertTrue(
+                    torch.equal(out.sort(1).values, want.sort(1).values),
+                    (offset, base_cols, blocks_per_row),
+                )
+                self._check_set(logits, lengths.clamp(max=n), tables, out)
 
     def test_masked_keys_fill_the_row_last(self):
         n = 100_000

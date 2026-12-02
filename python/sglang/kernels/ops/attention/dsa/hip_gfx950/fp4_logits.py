@@ -35,8 +35,9 @@ QUERY_SCALE_BYTES = 256
 
 
 def takes(query: Fp4IndexQuery, weights: torch.Tensor) -> bool:
-    """Whether fp4_paged_mqa_topk scores these queries and weights: contiguous
-    uint8 payload [rows, 32, 64] and scales, and fp32 weights [rows, 32]."""
+    """Whether fp4_paged_mqa_topk scores these queries and weights: contiguous,
+    16-byte aligned uint8 payload [rows, 32, 64] and scales, and fp32 weights
+    [rows, 32]."""
     rows = query.shape[0]
     payload, scale = query.payload, query.scale
     return (
@@ -45,9 +46,10 @@ def takes(query: Fp4IndexQuery, weights: torch.Tensor) -> bool:
         and scale.numel() == rows * QUERY_SCALE_BYTES
         and weights.shape == (rows, HEADS)
         and weights.dtype == torch.float32
-        and payload.is_contiguous()
-        and scale.is_contiguous()
-        and weights.is_contiguous()
+        and all(
+            t.is_contiguous() and t.data_ptr() % 16 == 0
+            for t in (payload, scale, weights)
+        )
     )
 
 
@@ -100,9 +102,9 @@ def fp4_paged_mqa_topk(
         row_ends,
         logits,
         ghist[:rows],
-        # the top-k reads a row up to its page_table_1 width, and the histogram
-        # must count exactly the keys it reads
-        min(max_seq_len, page_table_1.stride(0)),
+        # the top-k reads a row up to its page_table_1 width (not its row stride),
+        # and the histogram must count exactly the keys it reads
+        min(max_seq_len, page_table_1.shape[1]),
         rows_per_seq,
         max(1, SCORER_BLOCKS // seqs),
     )

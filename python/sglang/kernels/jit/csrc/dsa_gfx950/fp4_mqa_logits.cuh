@@ -312,14 +312,32 @@ struct Fp4LogitsHistKernel {
     auto seqs_ = SymbolicSize{"seqs"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
+    // q, weights and the pages are read 16 bytes at a time.
     TensorMatcher({rows_, int64_t{impl::HEADS}, int64_t{impl::HEAD_BYTES}})
         .with_dtype<uint8_t>()
         .with_device(device_)
+        .ensure_alignment(16)
         .verify(q);
-    TensorMatcher({rows_, int64_t{impl::QS_ROW_BYTES}}).with_dtype<uint8_t>().with_device(device_).verify(q_scale);
-    TensorMatcher({rows_, int64_t{impl::HEADS}}).with_dtype<fp32_t>().with_device(device_).verify(weights);
-    TensorMatcher({-1, int64_t{impl::KV_PAGE_BYTES}}).with_dtype<uint8_t>().with_device(device_).verify(kv);
-    TensorMatcher({-1, int64_t{impl::KS_PAGE_BYTES}}).with_dtype<uint8_t>().with_device(device_).verify(kv_scale);
+    TensorMatcher({rows_, int64_t{impl::QS_ROW_BYTES}})
+        .with_dtype<uint8_t>()
+        .with_device(device_)
+        .ensure_alignment(16)
+        .verify(q_scale);
+    TensorMatcher({rows_, int64_t{impl::HEADS}})
+        .with_dtype<fp32_t>()
+        .with_device(device_)
+        .ensure_alignment(16)
+        .verify(weights);
+    TensorMatcher({-1, int64_t{impl::KV_PAGE_BYTES}})
+        .with_dtype<uint8_t>()
+        .with_device(device_)
+        .ensure_alignment(16)
+        .verify(kv);
+    TensorMatcher({-1, int64_t{impl::KS_PAGE_BYTES}})
+        .with_dtype<uint8_t>()
+        .with_device(device_)
+        .ensure_alignment(16)
+        .verify(kv_scale);
     TensorMatcher({seqs_, -1}).with_dtype<int32_t>().with_device(device_).with_strides({-1, 1}).verify(tables);
     TensorMatcher({-1}).with_dtype<int32_t>().with_device(device_).verify(query_start_loc);
     TensorMatcher({-1}).with_dtype<int32_t>().with_device(device_).verify(row_ends);

@@ -21,6 +21,7 @@
 #include <hip/hip_runtime.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
 #include <cstdint>
 
 namespace sglang {
@@ -120,7 +121,8 @@ struct Slice {
   uint32_t start, len;
 };
 
-// This block's slice, cut on float4 boundaries so every load stays 16B aligned.
+// This block's slice, cut on float4 boundaries so every load from a 16B-aligned
+// row stays 16B aligned.
 __device__ __forceinline__ Slice slice_of(uint32_t row_len, uint32_t g, uint32_t G) {
   const uint32_t units = (row_len + 3u) / 4u;
   const uint32_t base = units / G;
@@ -136,6 +138,13 @@ __device__ __forceinline__ Slice slice_of(uint32_t row_len, uint32_t g, uint32_t
 template <typename Op>
 __device__ __forceinline__ void scan_slice(const float* __restrict__ in, Slice sl, Op op) {
   const uint32_t tx = threadIdx.x;
+  // A view's row off 16B (logits[:, 1:], an odd row stride) loads a float at a time.
+  if ((reinterpret_cast<uintptr_t>(in) & 15u) != 0u) {
+    for (uint32_t t = tx; t < sl.len; t += BS) {
+      op(in[sl.start + t], sl.start + t);
+    }
+    return;
+  }
   const uint32_t vec_len = sl.len & ~3u;
   const float4* in4 = reinterpret_cast<const float4*>(in + sl.start);
   const uint32_t n4 = vec_len >> 2;
@@ -595,16 +604,14 @@ __device__ __forceinline__ void flush_hist(const uint32_t* __restrict__ s_hist, 
 // The keys of a row, [0, row_len).  row_ends is device data, so no host check
 // can bound it.  Unclamped, an oversized row reads past its page table, and
 // under PTMODE 2 past s_pt -- which stays inside LDS and so returns garbage
-// rather than faulting -- and past the logits row.  The paired logits kernel
-// bounds its write by the same two quantities, and the two must agree: a row
-// binned there but skipped here is never zeroed.
-__device__ __forceinline__ uint32_t
-row_len_of(int32_t row_end, int64_t lg_stride, int64_t pt_stride, uint32_t page_bits) {
-  const uint32_t pt_cap_pt = (uint32_t)((uint64_t)pt_stride << page_bits);
-  const uint32_t pt_cap_lg = (uint32_t)lg_stride;
-  const uint32_t pt_cap = pt_cap_pt < pt_cap_lg ? pt_cap_pt : pt_cap_lg;
+// rather than faulting -- and past the logits row.  row_cap is the narrower of
+// the logits and page-table widths, not their row strides: a view's columns
+// past its width belong to someone else.  The paired logits kernel bounds its
+// write by the same widths, and the two must agree: a row binned there but
+// skipped here is never zeroed.
+__device__ __forceinline__ uint32_t row_len_of(int32_t row_end, uint32_t row_cap) {
   const uint32_t rl_u = row_end > 0 ? (uint32_t)row_end : 0u;
-  return rl_u < pt_cap ? rl_u : pt_cap;
+  return rl_u < row_cap ? rl_u : row_cap;
 }
 
 // topk_from_logits's row histogram, one launch ahead of the k_scatter that
@@ -615,14 +622,13 @@ __global__ __launch_bounds__(BS) void k_hist(
     const int32_t* __restrict__ row_ends,
     uint32_t* __restrict__ ghist,
     int64_t lg_stride,
-    int64_t pt_stride,
-    uint32_t page_bits,
+    uint32_t row_cap,
     uint32_t G,
     uint32_t hcopies) {
   __shared__ uint32_t s_hist[HIST_BINS];
   const uint32_t row = blockIdx.y;
   const uint32_t g = blockIdx.x;
-  const uint32_t row_len = row_len_of(row_ends[row], lg_stride, pt_stride, page_bits);
+  const uint32_t row_len = row_len_of(row_ends[row], row_cap);
   if (row_len <= TOPK) {
     return;
   }
@@ -781,6 +787,7 @@ __global__ __launch_bounds__(BS) void k_scatter(
     float* __restrict__ cand_val,
     int64_t lg_stride,
     int64_t pt_stride,
+    uint32_t row_cap,
     uint32_t page_bits,
     uint32_t page_mask,
     uint32_t cap,
@@ -820,7 +827,7 @@ __global__ __launch_bounds__(BS) void k_scatter(
   for (uint32_t c = 0; c < hcopies; ++c) {
     pre_crs += crs_ptr[c * GH_STRIDE];
   }
-  const uint32_t row_len = row_len_of(rl_s, lg_stride, pt_stride, page_bits);
+  const uint32_t row_len = row_len_of(rl_s, row_cap);
   const int32_t* __restrict__ pt = page_table + (int64_t)row * pt_stride;
   int32_t* __restrict__ o = out + (size_t)row * TOPK;
   if (row_len <= TOPK) {
@@ -939,6 +946,7 @@ __global__ __launch_bounds__(BS) void k_refine(
     float* __restrict__ cand_val,
     int64_t lg_stride,
     int64_t pt_stride,
+    uint32_t row_cap,
     uint32_t page_bits,
     uint32_t page_mask,
     uint32_t cap,
@@ -969,7 +977,7 @@ __global__ __launch_bounds__(BS) void k_refine(
   const uint32_t row = blockIdx.y;
   const uint32_t g = blockIdx.x;
   const uint32_t tx = threadIdx.x;
-  const uint32_t row_len = row_len_of(row_ends[row], lg_stride, pt_stride, page_bits);
+  const uint32_t row_len = row_len_of(row_ends[row], row_cap);
   if (row_len <= TOPK) {
     return;
   }
@@ -1139,11 +1147,11 @@ struct ScatterLaunch {
   dim3 grid;
   hipStream_t stream;
   int64_t lg_stride, pt_stride;
-  uint32_t page_bits, page_mask, cap, G, hcopies;
+  uint32_t row_cap, page_bits, page_mask, cap, G, hcopies;
   bool use_pt_window;
 
-  /// PTMODE 2 stages a per-block page-table window in LDS.  Page-table strides
-  /// too wide for that fixed window use the numerically identical PTMODE 0
+  /// PTMODE 2 stages a per-block page-table window in LDS.  Page tables too
+  /// wide for that fixed window use the numerically identical PTMODE 0
   /// global-gather specialization instead.
   static ScatterLaunch prepare(
       const tvm::ffi::TensorView logits,
@@ -1191,8 +1199,8 @@ struct ScatterLaunch {
     // bound the tensors the kernel indexes by blockIdx.y or by `cap`; each one
     // holds today only because fused_decode.py happens to allocate it that way.
     RuntimeCheck(
-        out.dim() == 2 && out.size(0) >= R && out.size(1) == static_cast<int64_t>(impl::TOPK),
-        "out must be [>=rows, ",
+        out.dim() == 2 && out.size(0) >= R && out.size(1) == static_cast<int64_t>(impl::TOPK) && out.is_contiguous(),
+        "out must be a contiguous [>=rows, ",
         impl::TOPK,
         "], got a ",
         out.dim(),
@@ -1203,29 +1211,34 @@ struct ScatterLaunch {
     RuntimeCheck(
         page_table.dim() == 2 && page_table.size(0) >= R && page_table.stride(1) == 1,
         "page_table must be [>=rows, width] with unit-stride rows");
+    // Candidate row r is at r * cap in both buffers.
     RuntimeCheck(
-        cand_val.dim() == 2 && cand_val.size(0) >= R && cand_val.size(1) >= cap,
-        "cand_val must be at least as wide as cand_idx (",
+        cand_idx.size(0) >= R && cand_idx.is_contiguous() && cand_val.dim() == 2 && cand_val.size(0) >= R &&
+            cand_val.size(1) >= cap && cand_val.is_contiguous(),
+        "cand_idx and cand_val must be contiguous, one row per row, cand_val at least as wide as cand_idx (",
         cap,
         ")");
-    RuntimeCheck(cand_idx.size(0) >= R, "cand_idx must have one row per row");
-    // scan_slice reads the row base as float4, so the row stride has to keep
-    // that base 16B-aligned; the slice starts are multiples of 4 by construction.
-    RuntimeCheck(
-        logits.stride(1) == 1 && L % 4 == 0,
-        "logits rows must be unit-stride with a stride(0) divisible by 4, got ",
-        L);
+    // scan_slice loads a 16B-aligned row as float4 and any other a float at a time.
+    RuntimeCheck(logits.dim() == 2 && logits.stride(1) == 1, "logits must be [rows, width] with unit-stride rows");
     // The cursor carries the same zero-in/zero-out invariant as ghist.
     RuntimeCheck(
-        cursor.numel() == R * static_cast<int64_t>(impl::RC_STRIDE),
-        "cursor must be [rows, ",
+        cursor.numel() == R * static_cast<int64_t>(impl::RC_STRIDE) && cursor.is_contiguous(),
+        "cursor must be a contiguous [rows, ",
         impl::RC_STRIDE,
         "], got ",
         cursor.numel(),
         " elements for ",
         R,
         " rows");
-    RuntimeCheck(cap >= static_cast<int64_t>(impl::TOPK), "candidate capacity must be >= TopK");
+    // A row's keys end at the narrower view, whatever the row strides.
+    const int64_t row_cap = std::min<int64_t>(logits.size(1), page_table.size(1) << PB);
+    // A row's threshold bin may hold all its keys, and candidates past cap are dropped.
+    RuntimeCheck(
+        cap >= static_cast<int64_t>(impl::TOPK) && cap >= row_cap,
+        "candidate capacity must be >= TopK and >= the row width ",
+        row_cap,
+        ", got ",
+        cap);
     // Every pointer below is a static_cast, which validates nothing -- unlike
     // the data_ptr<T>() these replaced. page_table is the one a caller supplies.
     RuntimeCheck(
@@ -1234,17 +1247,20 @@ struct ScatterLaunch {
             is_type<fp32_t>(cand_val.dtype()),
         "logits/cand_val must be fp32 and out/page_table/ghist/cursor/cand_idx int32");
 
-    // PTMODE 2 is faster when its per-block page-table slice fits in LDS.  PTS
-    // is a static graph property while row_ends is replay-time data, so use PTS
-    // as the conservative upper bound.  PTMODE 0 has no page-table-width limit.
+    // PTMODE 2 is faster when its per-block page-table slice fits in LDS.  The
+    // page-table width is a static graph property while row_ends is replay-time
+    // data, so use the width as the conservative upper bound.  PTMODE 0 has no
+    // page-table-width limit.
+    const int64_t PTC = page_table.size(1);
     const bool use_pt_window =
-        (PTS + static_cast<int64_t>(G) - 1) / static_cast<int64_t>(G) + 2 <= static_cast<int64_t>(impl::PT_WIN);
+        (PTC + static_cast<int64_t>(G) - 1) / static_cast<int64_t>(G) + 2 <= static_cast<int64_t>(impl::PT_WIN);
 
     return ScatterLaunch{
         dim3(static_cast<unsigned>(G), static_cast<unsigned>(R), 1),
         LaunchKernel::resolve_device(logits.device()),
         L,
         PTS,
+        static_cast<uint32_t>(row_cap),
         PB,
         PM,
         static_cast<uint32_t>(cap),
@@ -1254,13 +1270,13 @@ struct ScatterLaunch {
   }
 };
 
-#define SGL_DSA_SCATTER_ARGS                                                                                     \
-  s.grid, dim3(dsa_gfx950::topk::BS, 1, 1), 0, s.stream, static_cast<fp32_t*>(logits.data_ptr()),                \
-      static_cast<int32_t*>(row_ends.data_ptr()), static_cast<int32_t*>(page_table.data_ptr()),                  \
-      static_cast<int32_t*>(out.data_ptr()), static_cast<uint32_t*>(ghist.data_ptr()),                           \
-      static_cast<int32_t*>(cursor.data_ptr()), static_cast<int32_t*>(cand_idx.data_ptr()),                      \
-      static_cast<fp32_t*>(cand_val.data_ptr()), s.lg_stride, s.pt_stride, s.page_bits, s.page_mask, s.cap, s.G, \
-      s.hcopies
+#define SGL_DSA_SCATTER_ARGS                                                                                           \
+  s.grid, dim3(dsa_gfx950::topk::BS, 1, 1), 0, s.stream, static_cast<fp32_t*>(logits.data_ptr()),                      \
+      static_cast<int32_t*>(row_ends.data_ptr()), static_cast<int32_t*>(page_table.data_ptr()),                        \
+      static_cast<int32_t*>(out.data_ptr()), static_cast<uint32_t*>(ghist.data_ptr()),                                 \
+      static_cast<int32_t*>(cursor.data_ptr()), static_cast<int32_t*>(cand_idx.data_ptr()),                            \
+      static_cast<fp32_t*>(cand_val.data_ptr()), s.lg_stride, s.pt_stride, s.row_cap, s.page_bits, s.page_mask, s.cap, \
+      s.G, s.hcopies
 
 /// The selection from the row histograms in ghist: k_scatter, then k_refine.
 inline void launch_select(
@@ -1332,8 +1348,7 @@ struct TopKFromLogitsKernel {
         static_cast<int32_t*>(row_ends.data_ptr()),
         static_cast<uint32_t*>(ghist.data_ptr()),
         s.lg_stride,
-        s.pt_stride,
-        s.page_bits,
+        s.row_cap,
         s.G,
         s.hcopies);
     launch_select(s, logits, row_ends, page_table, out, ghist, cursor, cand_idx, cand_val);
