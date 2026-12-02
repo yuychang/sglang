@@ -162,27 +162,26 @@ __global__ __launch_bounds__(WARPS * 64) void fp4_logits_hist(
   const int first = qsl[seq];
   const int count = min(qsl[seq + 1] - first, RW);
 
-  // A row's keys stop at the bound the paired top-k clamps it to, and only rows
-  // that top-k selects from (longer than TOPK) are binned: one binned here but
-  // skipped there is never zeroed, and stays dirty for the life of the process.
+  // Only the rows the paired top-k selects from (longer than TOPK) are scored
+  // and binned, len 0 marking the rest: it maps a shorter row's positions
+  // without reading its logits, and a row binned here but skipped there is never
+  // zeroed, staying dirty for the life of the process.  A row's keys stop at the
+  // bound that top-k clamps it to.
   int len[RW];
   int max_len = 0;
-  bool any_hist = false;
 #pragma unroll
   for (int r = 0; r < RW; ++r) {
-    const int e = r < count ? row_ends[first + r] : 0;
-    len[r] = min(max(e, 0), row_cap);
+    const int e = r < count ? min(max(row_ends[first + r], 0), row_cap) : 0;
+    len[r] = e > TOPK ? e : 0;
     max_len = max(max_len, len[r]);
-    any_hist |= len[r] > TOPK;
   }
-  if (any_hist) {
-    for (int i = threadIdx.x; i < RW * NBIN / 4; i += NTH) {
-      reinterpret_cast<i32x4*>(&s_hist[0][0])[i] = i32x4{0, 0, 0, 0};
-    }
+  if (max_len == 0) return;
+  for (int i = threadIdx.x; i < RW * NBIN / 4; i += NTH) {
+    reinterpret_cast<i32x4*>(&s_hist[0][0])[i] = i32x4{0, 0, 0, 0};
   }
 
   // The rows' query operands, scale dwords and weights (times relu's 1/2).  A
-  // row past the sequence reads its first row and is never stored.
+  // row past the sequence reads its first row; a row of len 0 is never stored.
   i32x4 qa[RW][2];
   int qsd[RW];
   f32x4 w[RW][2];
@@ -201,7 +200,7 @@ __global__ __launch_bounds__(WARPS * 64) void fp4_logits_hist(
     qsd[r] = *(const int*)(qs + (size_t)row * QS_ROW_BYTES + g * 64 + c * 4);
   }
 
-  if (any_hist) __syncthreads();
+  __syncthreads();
 
   const int* __restrict__ pt = tables + (size_t)seq * table_stride;
   const int npages = (max_len + PAGE - 1) / PAGE;
@@ -215,7 +214,7 @@ __global__ __launch_bounds__(WARPS * 64) void fp4_logits_hist(
     const int key = p * PAGE + g * 16 + c;
 #pragma unroll
     for (int r = 0; r < RW; ++r) {
-      if (r >= count) break;
+      if (len[r] == 0) continue;
       float tile[4];
 #pragma unroll
       for (int t = 0; t < 4; ++t) {
@@ -246,19 +245,16 @@ __global__ __launch_bounds__(WARPS * 64) void fp4_logits_hist(
       const float v = swap16_sum(lo, hi);
       if (key < len[r]) {
         out[(size_t)(first + r) * out_stride + key] = v;
-        if (len[r] > TOPK) {
-          atomicAdd(&s_hist[r][order_bin<LOWB>(v)], 1u);
-        }
+        atomicAdd(&s_hist[r][order_bin<LOWB>(v)], 1u);
       }
     }
     cur = nxt;
   }
 
-  if (!any_hist) return;
   __syncthreads();
 #pragma unroll
   for (int r = 0; r < RW; ++r) {
-    if (len[r] <= TOPK) continue;
+    if (len[r] == 0) continue;
     // Every block of a sequence adds into the same bins at about the same
     // time, so the blocks are spread over the row's hcopies histograms.
     unsigned int* __restrict__ gh = ghist + ((size_t)(first + r) * hcopies + blockIdx.x % hcopies) * GHS;
@@ -286,10 +282,11 @@ __global__ __launch_bounds__(WARPS * 64) void fp4_logits_hist(
 }  // namespace dsa_gfx950::fp4_logits
 
 struct Fp4LogitsHistKernel {
-  /// logits[r, k] for k below min(row_ends[r], row_cap), and the histogram of the
-  /// rows longer than TOPK added into ghist, whose rows are k histograms of
-  /// 2^DSA_TOPK_HIST_BITS + 64 bins.  A sequence's rows are query_start_loc's,
-  /// at most rows_per_seq <= 8 of them.
+  /// For each row with n = min(row_ends[r], row_cap) > TOPK, the only rows that
+  /// topk_transform.cuh reads: logits[r, k] for k < n, and the row's histogram
+  /// added into ghist, whose rows are k histograms of 2^DSA_TOPK_HIST_BITS + 64
+  /// bins.  Other rows are left as they were.  A sequence's rows are
+  /// query_start_loc's, at most rows_per_seq <= 8 of them.
   static void
   run(const tvm::ffi::TensorView q,
       const tvm::ffi::TensorView q_scale,

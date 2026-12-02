@@ -179,17 +179,21 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
             )
 
     def test_logits_and_histogram_match_flydsl(self):
+        """Rows longer than 2048 match FlyDSL bit for bit and bin every key; the
+        top-k never reads a shorter row, so it is neither scored nor binned."""
         hist_bits = self.loader.FP4_LOGITS_HIST_BITS
         bins = 1 << hist_bits
         copies = self.fp4_logits.HIST_COPIES
         cases = [
-            # a c1 verify request, two, mixed short and long rows, decode rows, and
-            # a row at the maximum context
+            # a c1 verify request, two, mixed short and long rows, decode rows, a
+            # row at the maximum context, all rows short, and rows 2045..2052
             (8, [366_000]),
             (8, [397_000, 120_000]),
             (4, [300_000, 70_000, 2_000, 2_051]),
             (1, [100_000]),
             (8, [1 << 20]),
+            (8, [2_000]),
+            (8, [2_052]),
         ]
         for seed, (rows_per_seq, seq_lens) in enumerate(cases):
             c = _case(rows_per_seq, seq_lens, seed)
@@ -213,16 +217,21 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
             )
             hist = self.ghist[:rows].view(rows, copies, bins + 64).sum(1)
             for r, n in enumerate(c["lengths"].tolist()):
-                self.assertTrue(
-                    torch.equal(
-                        logits[r, :n].view(torch.int32), ref[r, :n].view(torch.int32)
-                    ),
-                    f"case {seed} row {r}: logits differ from FlyDSL",
-                )
                 want = torch.zeros(bins, dtype=torch.int64, device="cuda")
                 if n > TOPK:
+                    self.assertTrue(
+                        torch.equal(
+                            logits[r, :n].view(torch.int32),
+                            ref[r, :n].view(torch.int32),
+                        ),
+                        f"case {seed} row {r}: logits differ from FlyDSL",
+                    )
                     want = torch.bincount(
                         _order_bins(ref[r, :n], hist_bits), minlength=bins
+                    )
+                else:
+                    self.assertTrue(
+                        bool(logits[r].isnan().all()), f"case {seed} row {r}: scored"
                     )
                 self.assertTrue(
                     torch.equal(hist[r, :bins].long(), want),
