@@ -94,6 +94,7 @@ _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
 if TYPE_CHECKING:
     from sglang.kernels.ops.attention.dsa.mla_v_absorb import MlaValueProjection
+    from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
     from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 
 if _use_aiter:
@@ -488,10 +489,11 @@ def _mla_value_projection(
     would hand to mla_v_absorb; None where that path does not apply."""
     from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
 
+    if not _use_aiter_gfx95:
+        return None
     kernel = get_exec().kernel
     if not (
-        _use_aiter_gfx95
-        and kernel.enable_amd_monokernel
+        kernel.enable_amd_monokernel
         and kernel.dsa_decode_backend == "triton"
         and forward_batch.forward_mode.is_target_verify()
         and attn.use_dsa
@@ -546,6 +548,28 @@ def _finish_mla_value_projection(
             gate=value_projection.gate,
         )
     return _absorbed_v_to_o_proj_input(attn, value_projection.out)
+
+
+def _indexer_front_mla_rows(
+    attn: DeepseekV2AttentionMLA,
+    forward_batch: ForwardBatch,
+    k_nope: torch.Tensor,
+    latent_cache: torch.Tensor,
+) -> Optional[Fp8DsMlaRows]:
+    """The KV rows the DSA backend would store, offered to the FP4 indexer front to
+    store beside its index keys: no RoPE on k_pe, one DCP rank; None elsewhere."""
+    mode = forward_batch.forward_mode
+    if not (
+        _use_aiter_gfx95
+        and attn.rotary_emb is None
+        and attn.current_attention_backend == "dsa"
+        and attn.dcp_size == 1
+        and (mode.is_decode_or_idle() or mode.is_target_verify())
+    ):
+        return None
+    from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
+
+    return Fp8DsMlaRows(k_nope=k_nope, k_rope=latent_cache[..., attn.kv_lora_rank :])
 
 
 def _fused_rope_cat_and_cache(
@@ -782,6 +806,7 @@ class DeepseekMLARocmForwardMixin:
         )
         q_lora = None
         topk_indices = None
+        mla_rows = None
         # A monokernel plugin that already ran the projection front (fused_qkv_a,
         # the q / kv norms, q_b: ``_mono_pre``) hands its outputs in.
         pre = self.__dict__.get("_mono_pre")
@@ -791,12 +816,16 @@ class DeepseekMLARocmForwardMixin:
             k_nope = pre["k_nope"].unsqueeze(1)
             q_lora = pre["q_lora"]
             if self.should_run_indexer(prev_topk_indices):
+                mla_rows = _indexer_front_mla_rows(
+                    self, forward_batch, pre["k_nope"], latent_cache
+                )
                 topk_indices = self.indexer(
                     x=hidden_states,
                     q_lora=q_lora,
                     positions=positions,
                     forward_batch=forward_batch,
                     layer_id=self.layer_id,
+                    **({} if mla_rows is None else {"mla_rows": mla_rows}),
                 )
             else:
                 topk_indices = maybe_capture_indexer_topk(
@@ -1107,6 +1136,7 @@ class DeepseekMLARocmForwardMixin:
             llama_4_scaling,
             q_nope if fuse_bmm_rope_cache else None,
             pack_q8_for_asm,
+            mla_rows,
         )
 
     def _applies_rope_in_prepare(
@@ -1157,8 +1187,9 @@ class DeepseekMLARocmForwardMixin:
         llama_4_scaling,
         q_nope_unabsorbed=None,
         asm_q8: bool = False,
+        mla_rows: Optional[Fp8DsMlaRows] = None,
     ):
-        save_kv_cache = True
+        save_kv_cache = mla_rows is None or not mla_rows.stored
         value_projection = None
 
         if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
@@ -1274,6 +1305,7 @@ class DeepseekMLARocmForwardMixin:
                         forward_batch,
                         q_rope=q_pe,
                         k_rope=k_pe,
+                        save_kv_cache=save_kv_cache,
                         **extra_args,
                         **(
                             dict(topk_indices=topk_indices)

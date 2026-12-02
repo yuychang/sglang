@@ -9,6 +9,7 @@ import torch
 
 from sglang.kernels.ops.attention.dsa.fp4_index_hip import indexer_q_fp4_head_gate
 from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
+from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
 from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.cp.utils import is_cp_active
@@ -67,6 +68,7 @@ class RocmNoPEPrologue:
         forward_batch,
         layer_id: int,
         act_quant,
+        mla_rows: Optional[Fp8DsMlaRows] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         fuse_k_norm = self.mono_k_norm and dsa_indexer_hip.fuse_index_k_norm(
             indexer, forward_batch
@@ -107,6 +109,7 @@ class RocmNoPEPrologue:
                 key=key,
                 query=query,
                 gate=gate,
+                mla_rows=mla_rows,
             )
         if fuse_k_norm:
             # key is k_norm's input; the fused store applies k_norm

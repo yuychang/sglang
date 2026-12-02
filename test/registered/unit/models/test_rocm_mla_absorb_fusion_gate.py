@@ -435,5 +435,71 @@ class TestMlaValueProjectionRequest(CustomTestCase):
         self.assertEqual(g_proj.call_count, 0)
 
 
+class _AbsorbedMqa(_Mqa):
+    def __call__(self, q, k, v, forward_batch, *, save_kv_cache, **kwargs):
+        super().__call__(q, k, v, forward_batch, save_kv_cache=save_kv_cache)
+
+
+class TestIndexerFrontMlaRows(CustomTestCase):
+    """The KV rows the FP4 indexer front may store in place of the DSA backend."""
+
+    def test_offered_only_where_the_backend_stores_them_unchanged(self):
+        """With RoPE still due on k_pe, or rows sharded across DCP ranks, the front
+        would store other bytes at other rows than the backend does."""
+        latent = torch.randn(4, 576).bfloat16()
+        k_nope = torch.randn(4, 512).bfloat16()
+
+        def offered(mode=ForwardMode.TARGET_VERIFY, **overrides):
+            attn = _attn(**{"rotary_emb": None, "kv_lora_rank": 512, **overrides})
+            with mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", True):
+                return forward_mla_rocm._indexer_front_mla_rows(
+                    attn, _batch(mode), k_nope, latent
+                )
+
+        rows = offered()
+        self.assertIs(rows.k_nope, k_nope)
+        self.assertTrue(torch.equal(rows.k_rope, latent[:, 512:]))
+        self.assertFalse(rows.stored)
+        self.assertIsNone(offered(rotary_emb=object()))
+        self.assertIsNone(offered(dcp_size=2))
+        self.assertIsNone(offered(mode=ForwardMode.EXTEND))
+
+    def test_core_stores_the_rows_unless_the_front_did(self):
+        """A front that fell back leaves the store to the backend; a stored row
+        is not written twice."""
+        from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
+
+        for stored in (False, True):
+            attn = _RocmAttn(
+                current_attention_backend="dsa",
+                rotary_emb=None,
+                attn_mqa=_AbsorbedMqa(),
+                _skip_rope_for_dsa_tilelang_fused=lambda: False,
+                is_dcp_mla_decode_phase=lambda forward_batch: False,
+            )
+            rows = Fp8DsMlaRows(
+                k_nope=torch.empty(2, 512), k_rope=torch.empty(2, 64), stored=stored
+            )
+            # the gfx950 value projection reads the published exec config
+            with (
+                mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", False),
+                self.assertRaises(_CoreDone),
+            ):
+                attn.forward_absorb_rocm_core(
+                    torch.empty(2, 1, 64),
+                    torch.empty(2, 1, 64),
+                    torch.empty(2, 1, 512),
+                    torch.empty(2, 1, 512),
+                    _batch(ForwardMode.TARGET_VERIFY),
+                    None,
+                    torch.zeros(2, dtype=torch.int64),
+                    None,
+                    None,
+                    None,
+                    mla_rows=rows,
+                )
+            self.assertEqual(attn.attn_mqa.save_kv_cache, not stored)
+
+
 if __name__ == "__main__":
     unittest.main()

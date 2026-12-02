@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import logging
-from typing import Any, Callable, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple
 
 import torch
 
@@ -16,6 +16,9 @@ from sglang.kernels.ops.attention.fla.layernorm_gated import rms_norm_gated
 from sglang.srt.layers.dcp.layout import get_dcp_lens
 from sglang.srt.layers.layernorm import LayerNorm
 from sglang.srt.utils import is_gfx95_supported, print_info_once
+
+if TYPE_CHECKING:
+    from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
 
 logger = logging.getLogger(__name__)
 
@@ -444,6 +447,31 @@ def fuse_fp4_index_front(
     )
 
 
+def _fp8_ds_mla_layer_buffer(
+    pool, layer_id: int, rows: Fp8DsMlaRows
+) -> Optional[Tuple[torch.Tensor, bool]]:
+    """The layer's KV rows and their UE8M0 scale flag where the pool's own MLA write
+    would quantize ``rows`` into an unsharded fp8_ds_mla layout at out_cache_loc;
+    None elsewhere."""
+    from sglang.kernels.ops.kvcache.mla_buffer import (
+        set_mla_kv_buffer_fp8_ds_mla_covered,
+    )
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, HybridLinearKVPool
+    from sglang.srt.runtime_context import get_parallel
+
+    inner_pool = pool.full_kv_pool if isinstance(pool, HybridLinearKVPool) else pool
+    if not (
+        isinstance(inner_pool, DSATokenToKVPool)
+        and inner_pool.dsa_kv_cache_store_fp8
+        and get_parallel().attn_dcp_size == 1
+    ):
+        return None
+    kv_buffer = pool.get_key_buffer(layer_id)
+    if not set_mla_kv_buffer_fp8_ds_mla_covered(kv_buffer, rows.k_nope, rows.k_rope):
+        return None
+    return kv_buffer, inner_pool.kv_scale_ue8m0
+
+
 def fp4_index_front_prenorm(
     indexer,
     forward_batch,
@@ -451,8 +479,10 @@ def fp4_index_front_prenorm(
     key: torch.Tensor,
     query: torch.Tensor,
     gate: torch.Tensor,
+    mla_rows: Optional[Fp8DsMlaRows] = None,
 ) -> Tuple[Any, torch.Tensor]:
-    """Fused k_norm + FP4 index-K store + FP4 indexer Q/gate pack in one launch."""
+    """Fused k_norm + FP4 index-K store + FP4 indexer Q/gate pack in one launch,
+    and the MLA KV store of ``mla_rows`` where the pool takes it there."""
     from sglang.kernels.ops.attention.dsa import fp4_index_hip
     from sglang.srt.layers.attention.dsa.dsa_indexer import _index_k_dcp
     from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
@@ -464,6 +494,9 @@ def fp4_index_front_prenorm(
         out_loc = dcp_local_store_loc(
             forward_batch, layer_id, out_loc, dcp_size, dcp_rank
         )
+    mla_kv = None
+    if mla_rows is not None and dcp_size == 1:
+        mla_kv = _fp8_ds_mla_layer_buffer(pool, layer_id, mla_rows)
     kn = indexer.k_norm
     k_payload, k_scale = pool.get_index_k_fp4_buffers(layer_id)
     return fp4_index_hip.indexer_fp4_front_prenorm(
@@ -477,6 +510,9 @@ def fp4_index_front_prenorm(
         query=query.view(-1, indexer.n_heads, indexer.head_dim),
         gate=gate,
         softmax_scale=indexer.softmax_scale,
+        mla_rows=mla_rows if mla_kv is not None else None,
+        mla_kv_buffer=mla_kv[0] if mla_kv is not None else None,
+        mla_scale_ue8m0=mla_kv is not None and mla_kv[1],
     )
 
 

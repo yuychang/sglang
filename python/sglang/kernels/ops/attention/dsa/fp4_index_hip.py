@@ -17,6 +17,12 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.kvcache.mla_buffer import (
+    Fp8DsMlaRows,
+    fp8_ds_mla_row_views,
+    set_mla_kv_buffer_fp8_ds_mla_covered,
+    store_fp8_ds_mla_block,
+)
 from sglang.kernels.ops.quantization.fp4_indexer_quant import (
     _fp4_e2m1_code_rne,
     quantize_fp4_indexer_row,
@@ -241,9 +247,48 @@ def _fp4_k_norm_store_and_q_head_gate_kernel(
     SOFTMAX_SCALE: tl.constexpr,
     HB: tl.constexpr,
     Q_GROUPS: tl.constexpr,
+    MLA_Q,
+    MLA_S,
+    MLA_ROPE,
+    MLA_K_NOPE,
+    MLA_K_ROPE,
+    mla_k_nope_stride,
+    mla_k_rope_stride,
+    MLA_ROW_BYTES: tl.constexpr,
+    MLA_NOPE_BLOCKS: tl.constexpr,
+    MLA_DIM_ROPE: tl.constexpr,
+    FP8_MIN: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    MLA_SCALE_UE8M0: tl.constexpr,
 ):
     t = tl.program_id(0)
     g = tl.program_id(1)
+    if MLA_NOPE_BLOCKS > 0:
+        if g > Q_GROUPS:
+            if t >= K_TOKENS:
+                return
+            loc = tl.load(LOC + t).to(tl.int64)
+            # slot 0 is the pool's reserved padding row
+            if loc <= 0:
+                return
+            store_fp8_ds_mla_block(
+                t.to(tl.int64),
+                g - Q_GROUPS - 1,
+                loc * MLA_ROW_BYTES,
+                MLA_Q,
+                MLA_S,
+                MLA_ROPE,
+                MLA_K_NOPE,
+                MLA_K_ROPE,
+                mla_k_nope_stride,
+                mla_k_rope_stride,
+                MLA_NOPE_BLOCKS,
+                MLA_DIM_ROPE,
+                FP8_MIN,
+                FP8_MAX,
+                MLA_SCALE_UE8M0,
+            )
+            return
     if g == Q_GROUPS:
         if t >= K_TOKENS:
             return
@@ -298,6 +343,9 @@ def indexer_fp4_front_prenorm(
     query: torch.Tensor,
     gate: torch.Tensor,
     softmax_scale: float,
+    mla_rows: Optional[Fp8DsMlaRows] = None,
+    mla_kv_buffer: Optional[torch.Tensor] = None,
+    mla_scale_ue8m0: bool = False,
 ) -> tuple[Fp4IndexQuery, torch.Tensor]:
     """Fused k_norm + MXFP4 index-K store + MXFP4 indexer Q/gate pack in one launch.
 
@@ -307,6 +355,10 @@ def indexer_fp4_front_prenorm(
     Single-warp 2D [1, 128] reduction matches Fp32LayerNormHip's single-row decode/verify
     kernel (rows_per_block=1) bit-for-bit; larger multi-row Fp32LayerNormHip tiles differ
     only by FP32 non-associativity. Rejects non-contiguous page buffers or mismatched devices.
+
+    ``mla_rows`` go to the same locs of the layer's fp8_ds_mla ``mla_kv_buffer`` (one
+    unsharded DCP rank, set_mla_kv_buffer_fp8_ds_mla_covered), the bytes
+    set_mla_kv_buffer_fp8_ds_mla_triton writes; ``mla_rows.stored`` is then set.
     """
     device = query.device
     assert (
@@ -354,10 +406,29 @@ def indexer_fp4_front_prenorm(
     weights = torch.empty((tokens, heads, 1), dtype=torch.float32, device=device)
     k_tokens = min(key.shape[0], loc.shape[0])
     rows = max(tokens, k_tokens)
+    # placeholders for a launch without the MLA store, whose blocks compile out
+    mla_args, mla_nope, mla_rope, mla_row_bytes = (key,) * 5 + (0, 0), 0, 0, 0
+    if mla_rows is not None:
+        k_nope, k_rope = mla_rows.k_nope, mla_rows.k_rope
+        assert mla_kv_buffer is not None and set_mla_kv_buffer_fp8_ds_mla_covered(
+            mla_kv_buffer, k_nope, k_rope
+        )
+        assert k_nope.ndim == k_rope.ndim == 2 and k_nope.shape[0] >= k_tokens
+        mla_nope, mla_rope = k_nope.shape[-1], k_rope.shape[-1]
+        mla_row_bytes = mla_kv_buffer.shape[-1]
+        mla_args = (
+            *fp8_ds_mla_row_views(mla_kv_buffer, mla_nope, mla_rope),
+            k_nope,
+            k_rope,
+            k_nope.stride(0),
+            k_rope.stride(0),
+        )
+    mla_blocks = mla_nope // 128
+    fp8 = torch.finfo(torch.float8_e4m3fn)
     if rows:
         hb = _FRONT_Q_HEADS_PER_PROGRAM
         q_groups = 64 // hb
-        grid_y = q_groups + (1 if k_tokens > 0 else 0)
+        grid_y = q_groups + ((2 + mla_blocks if mla_blocks else 1) if k_tokens else 0)
         _fp4_k_norm_store_and_q_head_gate_kernel[(rows, grid_y)](
             key,
             norm_weight,
@@ -380,8 +451,17 @@ def indexer_fp4_front_prenorm(
             softmax_scale,
             hb,
             q_groups,
+            *mla_args,
+            MLA_ROW_BYTES=mla_row_bytes,
+            MLA_NOPE_BLOCKS=mla_blocks,
+            MLA_DIM_ROPE=mla_rope,
+            FP8_MIN=fp8.min,
+            FP8_MAX=fp8.max,
+            MLA_SCALE_UE8M0=mla_scale_ue8m0,
             num_warps=1,
         )
+    if mla_rows is not None:
+        mla_rows.stored = True
     return Fp4IndexQuery(q_payload, q_scale), weights
 
 

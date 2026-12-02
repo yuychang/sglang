@@ -457,6 +457,77 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
                 softmax_scale=128**-0.5,
             )
 
+    def test_fp4_front_stores_mla_rows_as_the_pool_write(self):
+        """MLA rows handed to the FP4 front land as the pool's fp8_ds_mla write stores
+        them, the reserved slot 0 untouched, and the index-K pages and packed queries
+        stay what the front writes without them."""
+        from sglang.kernels.ops.attention.dsa import fp4_index_hip
+        from sglang.kernels.ops.kvcache.mla_buffer import (
+            Fp8DsMlaRows,
+            set_mla_kv_buffer_fp8_ds_mla_triton,
+        )
+
+        torch.manual_seed(1)
+        device = torch.device("cuda")
+        kn = dsa_indexer_hip.Fp32LayerNormHip(128, dtype=torch.float32, eps=1e-6).to(
+            device
+        )
+        for tokens, scale_ue8m0 in ((8, True), (32, False), (1, True)):
+            key = torch.randn(tokens, 128, dtype=torch.bfloat16, device=device)
+            query = torch.randn(tokens, 32, 128, dtype=torch.bfloat16, device=device)
+            gate = torch.randn(tokens, 32, dtype=torch.bfloat16, device=device)
+            latent = (torch.randn(tokens, 576, device=device) * 4).bfloat16()
+            latent[-1, :128] = 0
+            rows = Fp8DsMlaRows(
+                k_nope=latent[:, :512].contiguous(), k_rope=latent[:, 512:]
+            )
+            loc = torch.arange(tokens, dtype=torch.int64, device=device) * 3 + 5
+            loc[0] = 0
+            p_ref = torch.full((2, 4096), 0x5A, dtype=torch.uint8, device=device)
+            s_ref = torch.full((2, 256), 0x3C, dtype=torch.uint8, device=device)
+            kv_ref = torch.randint(
+                0, 256, (128, 1, 656), dtype=torch.uint8, device=device
+            )
+            p_got, s_got, kv_got = p_ref.clone(), s_ref.clone(), kv_ref.clone()
+            args = dict(
+                key=key,
+                norm_weight=kn.weight,
+                norm_bias=kn.bias,
+                norm_eps=kn.variance_epsilon,
+                loc=loc,
+                query=query,
+                gate=gate,
+                softmax_scale=128**-0.5,
+            )
+
+            q_ref, w_ref = fp4_index_hip.indexer_fp4_front_prenorm(
+                k_payload=p_ref, k_scale=s_ref, **args
+            )
+            set_mla_kv_buffer_fp8_ds_mla_triton(
+                kv_ref,
+                loc,
+                rows.k_nope,
+                rows.k_rope,
+                scale_ue8m0=scale_ue8m0,
+                dcp_world_size=1,
+                dcp_rank=0,
+            )
+            q_got, w_got = fp4_index_hip.indexer_fp4_front_prenorm(
+                k_payload=p_got,
+                k_scale=s_got,
+                mla_rows=rows,
+                mla_kv_buffer=kv_got,
+                mla_scale_ue8m0=scale_ue8m0,
+                **args,
+            )
+
+            self.assertTrue(rows.stored)
+            self.assertTrue(torch.equal(kv_ref, kv_got), msg=f"MLA rows, T={tokens}")
+            self.assertTrue(torch.equal(p_ref, p_got) and torch.equal(s_ref, s_got))
+            self.assertTrue(torch.equal(q_ref.payload, q_got.payload))
+            self.assertTrue(torch.equal(q_ref.scale, q_got.scale))
+            self.assertTrue(torch.equal(w_ref, w_got))
+
     def test_mla_v_absorb_fused_gate_matches_bit_exact(self):
         """Fused mla_v_absorb + output gate preserves double BF16 rounding across
         typical, extreme-magnitude, and non-finite gate inputs."""

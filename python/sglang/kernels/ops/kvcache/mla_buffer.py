@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Optional
 
+import msgspec
 import torch
 import triton
 import triton.language as tl
@@ -402,6 +403,63 @@ def set_mla_kv_buffer_cast_triton(
     )
 
 
+class Fp8DsMlaRows(msgspec.Struct, kw_only=True):
+    """NoPE / RoPE rows of an fp8_ds_mla pool write that a fused launch may store in
+    place of the pool's own write; ``stored`` says whether it did."""
+
+    k_nope: torch.Tensor  # [T, nope_dim] bf16
+    k_rope: torch.Tensor  # [T, 64] bf16
+    stored: bool = False
+
+
+def fp8_ds_mla_row_views(
+    kv_buffer: torch.Tensor, nope_dim: int, rope_dim: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """An fp8_ds_mla pool's bytes seen as fp8 from byte 0, fp32 from the NoPE scales
+    and bf16 from the RoPE tail: the pointers store_fp8_ds_mla_block takes."""
+    flat = kv_buffer.view(torch.uint8).view(-1)
+    return (
+        flat.view(torch.float8_e4m3fn),
+        flat[nope_dim:].view(torch.float32),
+        flat[kv_buffer.shape[-1] - 2 * rope_dim :].view(torch.bfloat16),
+    )
+
+
+@triton.jit
+def store_fp8_ds_mla_block(
+    token,
+    blk,
+    row,
+    nope_q_ptr,
+    nope_s_ptr,
+    rope_ptr,
+    k_nope_ptr,
+    k_rope_ptr,
+    k_nope_stride,
+    k_rope_stride,
+    NUM_NOPE_BLOCKS: tl.constexpr,
+    DIM_ROPE: tl.constexpr,
+    FP8_MIN: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    SCALE_UE8M0: tl.constexpr,
+):
+    """Block ``blk`` of ``token``'s fp8_ds_mla row at byte ``row``: a quantized
+    128-wide NoPE tile and its scale, or past the NoPE tiles the bf16 RoPE."""
+    # the branches name their offsets apart: Triton merges a name both assign
+    if blk < NUM_NOPE_BLOCKS:
+        nope_offs = blk * 128 + tl.arange(0, 128)
+        y = tl.load(k_nope_ptr + token * k_nope_stride + nope_offs).to(tl.float32)
+        y_q, y_s = fp8_ds_mla_quant_tile(y, FP8_MIN, FP8_MAX, SCALE_UE8M0)
+        tl.store(nope_q_ptr + row + nope_offs, y_q.to(nope_q_ptr.dtype.element_ty))
+        tl.store(nope_s_ptr + row // 4 + blk, y_s)
+    else:
+        rope_offs = tl.arange(0, DIM_ROPE)
+        tl.store(
+            rope_ptr + row // 2 + rope_offs,
+            tl.load(k_rope_ptr + token * k_rope_stride + rope_offs),
+        )
+
+
 @triton.jit
 def _set_mla_kv_buffer_fp8_ds_mla_kernel(
     nope_q_ptr,
@@ -422,27 +480,27 @@ def _set_mla_kv_buffer_fp8_ds_mla_kernel(
     DCP_RANK: tl.constexpr,
     DCP_WORLD_SIZE: tl.constexpr,
 ):
-    # nope_q_ptr, nope_s_ptr and rope_ptr are the same byte rows seen as fp8 from
-    # byte 0, fp32 from the scales and bf16 from the RoPE tail.
     token = tl.program_id(0).to(tl.int64)
-    blk = tl.program_id(1)
     loc = tl.load(loc_ptr + token).to(tl.int64)
     if (loc == reserved_skip_index) | (loc % DCP_WORLD_SIZE != DCP_RANK):
         return
-    row = loc // DCP_WORLD_SIZE * ROW_BYTES
-    # the branches name their offsets apart: Triton merges a name both assign
-    if blk < NUM_NOPE_BLOCKS:
-        nope_offs = blk * 128 + tl.arange(0, 128)
-        y = tl.load(k_nope_ptr + token * k_nope_stride + nope_offs).to(tl.float32)
-        y_q, y_s = fp8_ds_mla_quant_tile(y, FP8_MIN, FP8_MAX, SCALE_UE8M0)
-        tl.store(nope_q_ptr + row + nope_offs, y_q.to(nope_q_ptr.dtype.element_ty))
-        tl.store(nope_s_ptr + row // 4 + blk, y_s)
-    else:
-        rope_offs = tl.arange(0, DIM_ROPE)
-        tl.store(
-            rope_ptr + row // 2 + rope_offs,
-            tl.load(k_rope_ptr + token * k_rope_stride + rope_offs),
-        )
+    store_fp8_ds_mla_block(
+        token,
+        tl.program_id(1),
+        loc // DCP_WORLD_SIZE * ROW_BYTES,
+        nope_q_ptr,
+        nope_s_ptr,
+        rope_ptr,
+        k_nope_ptr,
+        k_rope_ptr,
+        k_nope_stride,
+        k_rope_stride,
+        NUM_NOPE_BLOCKS,
+        DIM_ROPE,
+        FP8_MIN,
+        FP8_MAX,
+        SCALE_UE8M0,
+    )
 
 
 def set_mla_kv_buffer_fp8_ds_mla_covered(
@@ -481,23 +539,19 @@ def set_mla_kv_buffer_fp8_ds_mla_triton(
     k_nope = cache_k_nope.reshape(-1, cache_k_nope.shape[-1])
     k_rope = cache_k_rope.reshape(-1, cache_k_rope.shape[-1])
     nope_dim = k_nope.shape[-1]
-    row_bytes = kv_buffer.shape[-1]
-    flat = kv_buffer.view(torch.uint8).view(-1)
     n_loc = loc.numel()
     if n_loc == 0:
         return
     fp8 = torch.finfo(torch.float8_e4m3fn)
     _set_mla_kv_buffer_fp8_ds_mla_kernel[(n_loc, nope_dim // 128 + 1)](
-        flat.view(torch.float8_e4m3fn),
-        flat[nope_dim:].view(torch.float32),
-        flat[row_bytes - 2 * k_rope.shape[-1] :].view(torch.bfloat16),
+        *fp8_ds_mla_row_views(kv_buffer, nope_dim, k_rope.shape[-1]),
         k_nope,
         k_rope,
         loc,
         reserved_skip_index,
         k_nope.stride(0),
         k_rope.stride(0),
-        ROW_BYTES=row_bytes,
+        ROW_BYTES=kv_buffer.shape[-1],
         NUM_NOPE_BLOCKS=nope_dim // 128,
         DIM_ROPE=k_rope.shape[-1],
         FP8_MIN=fp8.min,
