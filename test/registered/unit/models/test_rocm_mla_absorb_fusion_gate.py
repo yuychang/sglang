@@ -336,5 +336,104 @@ class TestKimiK3OutputGateFusionHip(CustomTestCase):
         self.assertIsNotNone(attn3._gate_hidden_states)
 
 
+class TestMlaValueProjectionRequest(CustomTestCase):
+    """The request that lets the DSA Triton sparse MLA merge its split reduce
+    with the v absorb and the output gate (_mla_value_projection)."""
+
+    _ROWS, _HEADS, _V_DIM = 8, 12, 128
+
+    def setUp(self):
+        from sglang.srt.models.kimi_k3_amd import kimi_k3_hip
+
+        kernel = SimpleNamespace(
+            enable_amd_monokernel=True, dsa_decode_backend="triton"
+        )
+        for target, name, value in (
+            (forward_mla_rocm, "_use_aiter_gfx95", True),
+            (forward_mla_rocm, "get_exec", lambda: SimpleNamespace(kernel=kernel)),
+            (forward_mla_rocm, "is_in_tc_piecewise_cuda_graph", lambda: False),
+        ):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for name, value in (
+            ("_is_gfx95", True),
+            ("has_mono_output_gate_hip", kimi_k3_hip.has_mono_output_gate_hip),
+            ("mono_output_gate_hip", kimi_k3_hip.mono_output_gate_hip),
+        ):
+            patcher = mock.patch(
+                f"sglang.srt.models.kimi_k3.{name}", value, create=True
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _attn(self, *, mono_gate=None, g_proj=None, **overrides):
+        from sglang.srt.models.kimi_k3 import KimiK3MLAAttention
+
+        class _Attn(KimiK3MLAAttention):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+
+        attn = _Attn()
+        fields = dict(
+            use_dsa=True,
+            current_attention_backend="dsa",
+            dcp_size=1,
+            use_deep_gemm_bmm=False,
+            w_vc=torch.empty(
+                self._HEADS, self._V_DIM, 512, dtype=torch.bfloat16
+            ).transpose(1, 2),
+            w_scale=1.0,
+            num_local_heads=self._HEADS,
+            kv_b_proj=SimpleNamespace(set_lora=False),
+            o_proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
+            g_proj=g_proj,
+            use_output_gate=True,
+            _gate_hidden_states=torch.empty(self._ROWS, 64, dtype=torch.bfloat16),
+            _gate_pending_stream=None,
+            _gate_alt_stream=None,
+        )
+        fields.update(overrides)
+        for name, value in fields.items():
+            setattr(attn, name, value)
+        if mono_gate is not None:
+            attn.__dict__["_mono_pre"] = {"gate": mono_gate}
+        return attn
+
+    def _request(self, attn):
+        return forward_mla_rocm._mla_value_projection(
+            attn, _batch(ForwardMode.TARGET_VERIFY), self._ROWS
+        )
+
+    def test_off_where_core_works_between_attention_and_absorb(self):
+        """DCP merges the ranks' latents after attention, and a kv_b LoRA corrects
+        v from the latent: a projection inside attention would skip either one
+        without a trace."""
+        self.assertIsNotNone(self._request(self._attn()))
+        self.assertIsNone(self._request(self._attn(dcp_size=2)))
+        lora = SimpleNamespace(set_lora=True)
+        self.assertIsNone(self._request(self._attn(kv_b_proj=lora)))
+
+    def test_takes_only_a_monokernel_gate_and_only_once(self):
+        """The output gate is applied exactly once: a monokernel gate moves into the
+        request and out of the o_proj wrapper's reach; without one the request
+        carries none, and g_proj still runs beside attention, not before it."""
+        gate = torch.randn(self._ROWS, self._HEADS * self._V_DIM).bfloat16()
+        attn = self._attn(mono_gate=gate)
+        request = self._request(attn)
+        self.assertIs(request.gate, gate)
+        self.assertIsNone(attn._gate_hidden_states)
+        self.assertEqual(request.out.shape, (self._ROWS, self._HEADS, self._V_DIM))
+        self.assertFalse(request.projected)
+
+        g_proj = mock.MagicMock()
+        attn = self._attn(g_proj=g_proj)
+        hidden = attn._gate_hidden_states
+        request = self._request(attn)
+        self.assertIsNone(request.gate)
+        self.assertIs(attn._gate_hidden_states, hidden)
+        self.assertEqual(g_proj.call_count, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

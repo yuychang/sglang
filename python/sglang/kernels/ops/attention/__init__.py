@@ -828,6 +828,15 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.HIP}),
     )
 )
+for _fn in ("mla_v_absorb", "mla_reduce_v_absorb"):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.attention.dsa.mla_v_absorb:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.HIP}),
+        )
+    )
 
 for _op, _module in (
     ("finish_prefill_indexer_topk", "fp4_indexer"),
