@@ -156,6 +156,24 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
             out = self._run(logits, lengths, tables)
             self._check_set(logits, lengths, tables, out)
 
+    def test_crowded_threshold_bin_selects_the_torch_topk_set(self):
+        """Over 2048 distinct keys in the threshold's fp16 bin, as one layer's
+        decode scores cluster: the row's blocks split the bin on the next key
+        bits before the scan, so its refinement stays in LDS."""
+        lens = [337_128 - 7 + i for i in range(8)]
+        rows, width = len(lens), max(lens)
+        torch.manual_seed(13)
+        logits = torch.randn(rows, width, device="cuda")
+        # a 12-bit bin of [64, 128) holds ~5K keys, a sub-bin ~330; odd rows do
+        # not split
+        logits[0::2] = 64.0 + 64.0 * torch.rand(rows // 2, width, device="cuda")
+        lengths = torch.tensor(lens, dtype=torch.int32, device="cuda")
+        for r, n in enumerate(lens):
+            logits[r, n:] = float("inf")
+        tables = self._tables(rows, width, 13)
+        out = self._run(logits, lengths, tables, 64)
+        self._check_set(logits, lengths, tables, out)
+
     def test_masked_keys_fill_the_row_last(self):
         n = 100_000
         logits = torch.full((1, n), float("-inf"), device="cuda")

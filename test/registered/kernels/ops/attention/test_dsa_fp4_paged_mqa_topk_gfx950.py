@@ -285,6 +285,48 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
         self._assert_workspace_zero()
         self._check_set(_flydsl_logits(c), c["lengths"], page_table_1, out)
 
+    def test_crowded_threshold_bin_selects_the_torch_topk_set(self):
+        """Over 2048 distinct keys in the threshold bin, as one layer's decode
+        scores cluster: the row's blocks split the bin on the next key bits
+        before the scan, so its refinement stays in LDS."""
+        hist_bits = self.loader.FP4_LOGITS_HIST_BITS
+        bins = 1 << hist_bits
+        lens = [337_128 - 7 + i for i in range(8)]
+        rows, width = len(lens), max(lens)
+        torch.manual_seed(13)
+        logits = torch.randn(rows, width, device="cuda")
+        # a 10-bit bin of [64, 128) holds ~21K keys, a sub-bin ~1.3K; odd rows do
+        # not split
+        logits[0::2] = 64.0 + 64.0 * torch.rand(rows // 2, width, device="cuda")
+        lengths = torch.tensor(lens, dtype=torch.int32, device="cuda")
+        page_table_1 = _slot_table(rows, width, 13)
+        # without its coarse summary the threshold comes from the flat bins
+        for summary in (True, False):
+            # the scorer's bins, all in the first of a row's copies
+            hist = self.ghist[:rows].view(rows, self.fp4_logits.HIST_COPIES, bins + 64)
+            for r, n in enumerate(lens):
+                cnt = torch.bincount(
+                    _order_bins(logits[r, :n], hist_bits), minlength=bins
+                )
+                hist[r, 0, :bins] = cnt.int()
+                if summary:
+                    hist[r, 0, bins:] = cnt.view(64, -1).sum(1).int()
+            out = torch.empty((rows, TOPK), dtype=torch.int32, device="cuda")
+            self.loader.topk_module(hist_bits).topk_transform(
+                logits,
+                lengths,
+                page_table_1,
+                out,
+                self.ghist[:rows],
+                self.cursor[:rows],
+                self.cand_idx[:rows],
+                self.cand_val[:rows],
+                self.fp4_logits.TOPK_BLOCKS_PER_ROW,
+                1,
+            )
+            self._assert_workspace_zero()
+            self._check_set(logits, lengths, page_table_1, out)
+
     def test_graph_replay_matches_eager(self):
         c = _case(8, [250_000, 180_000], 31)
         rows = c["lengths"].numel()

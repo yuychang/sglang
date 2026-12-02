@@ -81,6 +81,17 @@ constexpr uint32_t RC_ARR = 4u;   // arrival counter (own dword)
 constexpr uint32_t RC_DEP = 5u;
 // Arrival counter of the histogram barrier (SELF_HIST), reset with the others.
 constexpr uint32_t RC_HARR = 6u;
+// A threshold bin over REF_CAP keys would leave the refinement streaming them
+// from global in one block, hundreds of us on clustered rows.  The row's blocks
+// (PRANK, so co-resident) instead histogram that bin on the next SUB_BITS key
+// bits behind a barrier, and the scan splits on the finer threshold.
+constexpr uint32_t SUB_BITS = 4u;
+constexpr uint32_t SUB_BINS = 1u << SUB_BITS;
+constexpr uint32_t SUB_SHIFT = LOW_BITS - SUB_BITS;
+static_assert(LOW_BITS >= SUB_BITS, "the sub-bins split the threshold bin's low key bits");
+constexpr uint32_t RC_SARR = 7u;  // arrival counter of the sub-bin barrier
+constexpr uint32_t RC_SUB = 16u;  // SUB_BINS counts, one 64-byte line
+static_assert(RC_SUB % 16u == 0u && RC_SUB + SUB_BINS <= RC_STRIDE, "the sub-bins must fit the row's counters");
 
 // PTMODE 2 stages a window of the page table in LDS.  A block's slice is
 // contiguous, so every position it can emit lies in one span of the table.
@@ -255,17 +266,22 @@ __device__ __forceinline__ uint32_t ld_bin(const uint32_t* p) {
 
 // The same threshold as find_thr<HIST_BINS>, from two levels, bit-identical.
 // A histogram written without its coarse summary fails silently, so lane 0's
-// suffix sum must equal row_len; on mismatch return HIER_BAD.
+// suffix sum must equal row_len; on mismatch the bin is HIER_BAD.
 constexpr uint32_t HIER_BAD = 0xFFFFFFFFu;
 
+// The threshold bin, the keys strictly above it, and the keys in it.
+struct Thr {
+  uint32_t bin, above, count;
+};
+
 template <bool COHERENT = false>
-__device__ __forceinline__ uint32_t find_thr_hier_impl(
+__device__ __forceinline__ Thr find_thr_hier_impl(
     const uint32_t* __restrict__ gh, uint32_t hcopies, uint32_t want, uint32_t crs, uint32_t total_must_be) {
   const uint32_t lane = threadIdx.x & (WAVE - 1u);
 
   const uint32_t s = wave_suffix_sum(crs);
   if (__shfl(s, 0, WAVE) != total_must_be) {
-    return HIER_BAD;
+    return Thr{HIER_BAD, 0u, 0u};
   }
   uint32_t sn = __shfl_down(s, 1, WAVE);
   if (lane == WAVE - 1u) {
@@ -295,7 +311,7 @@ __device__ __forceinline__ uint32_t find_thr_hier_impl(
   const uint32_t want2 = want - abv;
   const uint64_t b2 = __ballot(sf >= want2 && sfn < want2);
   const uint32_t l = b2 ? (uint32_t)(__ffsll((unsigned long long)b2) - 1) : 0u;
-  return j * FINE_PER_CRS + l;
+  return Thr{j * FINE_PER_CRS + l, abv + __shfl(sfn, (int)l, WAVE), __shfl(f, (int)l, WAVE)};
 }
 
 // Exact refinement of the threshold bin + padding.
@@ -634,6 +650,7 @@ __global__ __launch_bounds__(BS) void k_scatter(
   __shared__ int32_t s_pt[PTMODE == 2 ? PT_WIN : 1];
   __shared__ uint32_t s_emit;
   __shared__ uint32_t s_last;
+  __shared__ uint32_t s_sub[SUB_BINS];
   uint32_t* const s_hist = s_pool.hist;
   int32_t* const s_wbuf = s_pool.stage.wbuf;
   int32_t* const s_cidx = s_pool.stage.cidx;
@@ -722,9 +739,9 @@ __global__ __launch_bounds__(BS) void k_scatter(
   const uint32_t* __restrict__ gh = gh_row;
   // Issued before the barrier so its two dependent loads overlap the
   // page-table window staging above.  Needs neither LDS nor a barrier.
-  const uint32_t thr_h = find_thr_hier_impl<SELF_HIST>(gh, hcopies, TOPK, pre_crs, row_len);
+  const Thr th = find_thr_hier_impl<SELF_HIST>(gh, hcopies, TOPK, pre_crs, row_len);
   // The flat histogram is the fallback only.  Block-uniform.
-  const bool need_flat = (thr_h == HIER_BAD);
+  const bool need_flat = (th.bin == HIER_BAD);
 
   if (need_flat) {
     for (uint32_t i = tx; i < HIST_BINS; i += BS) {
@@ -743,12 +760,63 @@ __global__ __launch_bounds__(BS) void k_scatter(
   }
   __syncthreads();
 
+  uint32_t thr_count = th.count;
   if (need_flat) {
     find_thr<HIST_BINS>(s_hist, s_grp, TOPK, &s_thr, &s_above);
+    // Before the barrier: the scan's staging reuses s_hist.
+    thr_count = s_hist[s_thr];
     __syncthreads();
   }
 
-  const uint32_t thr = need_flat ? s_thr : thr_h;
+  const uint32_t thr = need_flat ? s_thr : th.bin;
+  // The scan's key and threshold: order_key16 >> LOW_BITS against the bin, or
+  // under `split` one level finer, against the bin's sub-bin.
+  uint32_t key_shift = LOW_BITS;
+  uint32_t key_thr = thr;
+  bool split = false;
+  if constexpr (PRANK) {
+    split = thr_count > REF_CAP;
+    if (split) {
+      const uint32_t above = need_flat ? s_above : th.above;
+      for (uint32_t i = tx; i < SUB_BINS; i += BS) {
+        s_sub[i] = 0u;
+      }
+      __syncthreads();
+      scan_slice(in, sl, [&](float v, uint32_t) {
+        const uint32_t k = order_key16(v);
+        if ((k >> LOW_BITS) == thr) {
+          atomicAdd(&s_sub[(k >> SUB_SHIFT) & (SUB_BINS - 1u)], 1u);
+        }
+      });
+      __syncthreads();
+      if (tx < SUB_BINS && s_sub[tx] != 0u) {
+        atomicAdd((uint32_t*)&rc[RC_SUB + tx], s_sub[tx]);
+      }
+      // Released and acquired as the SELF_HIST histogram barrier above is.
+      __builtin_amdgcn_s_waitcnt(/*vmcnt(0)*/ 0x0f70);
+      __syncthreads();
+      if (tx == 0) {
+        __hip_atomic_fetch_add((uint32_t*)&rc[RC_SARR], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        while (__hip_atomic_load((uint32_t*)&rc[RC_SARR], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < G) {
+          __builtin_amdgcn_s_sleep(2);
+        }
+      }
+      __syncthreads();
+      // The sub-bin holding the (TOPK - above)-th key of the bin from the top.
+      const uint32_t lane = tx & (WAVE - 1u);
+      const uint32_t c = lane < SUB_BINS ? ld_bin((const uint32_t*)&rc[RC_SUB + lane]) : 0u;
+      const uint32_t s = wave_suffix_sum(c);
+      uint32_t sn = __shfl_down(s, 1, WAVE);
+      if (lane == WAVE - 1u) {
+        sn = 0u;
+      }
+      const uint32_t want = TOPK - above;
+      const uint64_t b = __ballot(s >= want && sn < want);
+      const uint32_t sub_thr = b ? (uint32_t)(__ffsll((unsigned long long)b) - 1) : 0u;
+      key_shift = SUB_SHIFT;
+      key_thr = (thr << SUB_BITS) | sub_thr;
+    }
+  }
 
   const int32_t* __restrict__ pt = page_table + (int64_t)row * pt_stride;
   int32_t* __restrict__ o = out + (size_t)row * TOPK;
@@ -766,8 +834,8 @@ __global__ __launch_bounds__(BS) void k_scatter(
   };
 
   scan_slice(in, sl, [&](float v, uint32_t gi) {
-    const uint32_t kb = order_key16(v) >> LOW_BITS;
-    if (kb > thr) {
+    const uint32_t kb = order_key16(v) >> key_shift;
+    if (kb > key_thr) {
       // Winner outright: monotonicity of order_key16 guarantees it beats
       // every element of the threshold bin.
       const uint32_t p = atomicAdd(&s_wcnt, 1u);
@@ -782,7 +850,7 @@ __global__ __launch_bounds__(BS) void k_scatter(
           o[q] = SLOT(gi);
         }
       }
-    } else if (kb == thr) {
+    } else if (kb == key_thr) {
       const uint32_t p = atomicAdd(&s_ccnt, 1u);
       if (p < STAGE) {
         s_cidx[p] = (int32_t)gi;
@@ -941,6 +1009,14 @@ __global__ __launch_bounds__(BS) void k_scatter(
         rc[RC_DEP] = 0;
         if constexpr (SELF_HIST) {
           rc[RC_HARR] = 0;
+        }
+        // Every block read the sub-bins before its scan, so before arriving.
+        if (split) {
+          rc[RC_SARR] = 0;
+          int4* const sub4 = reinterpret_cast<int4*>(rc + RC_SUB);
+          for (uint32_t i = 0; i < SUB_BINS / 4u; ++i) {
+            sub4[i] = make_int4(0, 0, 0, 0);
+          }
         }
       }
     }
