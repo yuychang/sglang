@@ -26,6 +26,25 @@ TOPK_G = 64
 
 
 @cache_once
+def topk_module() -> Module:
+    """topk_transform.cuh alone, which the FP4 indexer uses without the rest."""
+    # The width is a module argument as well as a -D. The -D already keys the
+    # cache; the argument keeps two widths in separate modules, so their exports
+    # cannot collide in one process.
+    return load_jit(
+        "dsa_gfx950_topk",
+        f"hist_bits{LOGITS_HIST_BITS}",
+        cuda_files=["dsa_gfx950/topk_transform.cuh"],
+        cuda_wrappers=[
+            ("topk_transform", "TopKTransformKernel::run"),
+            ("topk_from_logits", "TopKFromLogitsKernel::run"),
+            ("hist_stride", "TopKHistStride::run"),
+        ],
+        extra_cuda_cflags=["-O3", f"-DDSA_TOPK_HIST_BITS={LOGITS_HIST_BITS}"],
+    )
+
+
+@cache_once
 def modules() -> Tuple[Module, Module, Module, Module]:
     """(gemv, qk, logits, topk) modules, or raise. qk goes early: it is the one
     that can fail for a reason outside this tree (a missing or stale aiter)."""
@@ -66,20 +85,7 @@ def modules() -> Tuple[Module, Module, Module, Module]:
             "-Wno-unused-result",
         ],
     )
-    # The width is a module argument as well as a -D. The -D already keys the
-    # cache; the argument keeps two widths in separate modules, so their exports
-    # cannot collide in one process.
-    topk = load_jit(
-        "dsa_gfx950_topk",
-        f"hist_bits{LOGITS_HIST_BITS}",
-        cuda_files=["dsa_gfx950/topk_transform.cuh"],
-        cuda_wrappers=[
-            ("topk_transform", "TopKTransformKernel::run"),
-            ("hist_stride", "TopKHistStride::run"),
-        ],
-        extra_cuda_cflags=["-O3", f"-DDSA_TOPK_HIST_BITS={LOGITS_HIST_BITS}"],
-    )
-    return gemv, qk, logits, topk
+    return gemv, qk, logits, topk_module()
 
 
 @cache_once
@@ -90,4 +96,13 @@ def modules_or_none() -> Optional[Tuple[Module, ...]]:
         return modules()
     except Exception as e:  # noqa: BLE001 - a build failure must never be fatal
         logger.warning("gfx950 fused DSA indexer unavailable, build failed: %s", e)
+        return None
+
+
+def topk_module_or_none() -> Optional[Module]:
+    """topk_module, or None after logging a build failure (as modules_or_none)."""
+    try:
+        return topk_module()
+    except Exception as e:  # noqa: BLE001 - a build failure must never be fatal
+        logger.warning("gfx950 DSA top-k unavailable, build failed: %s", e)
         return None

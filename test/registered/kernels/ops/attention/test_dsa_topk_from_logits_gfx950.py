@@ -1,0 +1,195 @@
+"""topk_from_logits (gfx950): the one-launch top-2048 + page_table_1 transform of
+the FP4 DSA indexer's decode / verify logits, against torch.topk's set and the
+legacy fused kernel it replaces."""
+
+import unittest
+
+import torch
+
+from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.test_utils import CustomTestCase
+
+# backend-specific: raw gfx950 wave64 kernel
+register_amd_ci(est_time=40, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
+
+TOPK = 2048
+# cand_idx/cand_val are as wide as the widest row, as the srt workspace makes them
+MAX_COLS = 1 << 20
+
+
+def _skip_reason():
+    if not torch.cuda.is_available():
+        return "no GPU"
+    arch = str(torch.cuda.get_device_properties(0).gcnArchName).split(":")[0]
+    if arch != "gfx950":
+        return f"gfx950-only kernel, got {arch}"
+    from sglang.kernels.ops.attention.dsa.hip_gfx950 import loader
+
+    if loader.topk_module_or_none() is None:
+        return "gfx950 DSA top-k failed to build"
+    return None
+
+
+SKIP = _skip_reason()
+
+
+@unittest.skipIf(SKIP is not None, SKIP or "")
+class TestTopkFromLogitsGfx950(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        from sglang.kernels.ops.attention.dsa.hip_gfx950 import topk
+
+        cls.topk = topk
+        rows = 16
+        cls.ghist = torch.zeros(
+            (rows, topk.hist_stride()), dtype=torch.int32, device="cuda"
+        )
+        cls.cursor = torch.zeros((rows, 32), dtype=torch.int32, device="cuda")
+        cls.cand_idx = torch.empty((rows, MAX_COLS), dtype=torch.int32, device="cuda")
+        cls.cand_val = torch.empty((rows, MAX_COLS), dtype=torch.float32, device="cuda")
+
+    def _run(self, logits, lengths, page_table, blocks_per_row=32):
+        out = self.topk.topk_from_logits(
+            logits,
+            lengths,
+            page_table,
+            self.ghist,
+            self.cursor,
+            self.cand_idx,
+            self.cand_val,
+            blocks_per_row,
+        )
+        torch.cuda.synchronize()
+        # zero in, zero out: a stale count corrupts the next call, a stale
+        # arrival counter hangs its barrier
+        self.assertEqual(int(self.ghist.count_nonzero()), 0)
+        self.assertEqual(int(self.cursor.count_nonzero()), 0)
+        return out
+
+    @staticmethod
+    def _tables(rows, width, seed):
+        """Row-distinct slot tables, so a slot names its row and position."""
+        g = torch.Generator(device="cuda").manual_seed(seed)
+        perm = torch.randperm(rows * width, device="cuda", generator=g)
+        return perm.to(torch.int32).view(rows, width)
+
+    def _check_set(self, logits, lengths, page_table, out):
+        """Every key above the 2048th largest value, then keys equal to it up to
+        2048; rows up to 2048 long exactly their positions; -1 after."""
+        inverse = torch.empty_like(page_table.view(-1), dtype=torch.int64)
+        inverse[page_table.view(-1).long()] = torch.arange(
+            page_table.numel(), device="cuda"
+        )
+        width = page_table.shape[1]
+        for r, n in enumerate(lengths.tolist()):
+            k = min(TOPK, n)
+            got = out[r]
+            self.assertTrue(bool((got[k:] == -1).all()), f"row {r}: padding")
+            flat = inverse[got[:k].long()]
+            self.assertTrue(bool((flat // width == r).all()), f"row {r}: table row")
+            pos = flat % width
+            self.assertEqual(int(pos.unique().numel()), k, f"row {r}: repeats")
+            self.assertTrue(bool((pos < n).all()), f"row {r}: past its length")
+            if n <= TOPK:
+                continue
+            row = logits[r, :n]
+            kth = torch.topk(row, TOPK).values[-1]
+            sel = row[pos]
+            self.assertTrue(bool((sel >= kth).all()), f"row {r}: below the 2048th")
+            self.assertEqual(
+                int((sel > kth).sum()), int((row > kth).sum()), f"row {r}: a larger key"
+            )
+
+    def test_long_rows_select_torch_topk_set_and_legacy_slots(self):
+        from sgl_kernel import fast_topk_transform_fused
+
+        cases = [
+            # one c1 verify request, then two, then one row at the maximum context
+            [366_000 - 7 + i for i in range(8)],
+            [397_000 - 7 + i for i in range(8)] + [120_000 - 7 + i for i in range(8)],
+            [MAX_COLS],
+        ]
+        for seed, lens in enumerate(cases):
+            rows = len(lens)
+            width = max(lens)
+            torch.manual_seed(seed)
+            logits = torch.randn(rows, width, device="cuda")
+            lengths = torch.tensor(lens, dtype=torch.int32, device="cuda")
+            for r, n in enumerate(lens):
+                # past a row's length: never read, so never selected
+                logits[r, n:] = float("inf")
+            tables = self._tables(rows, width, seed)
+            for blocks_per_row in (32, 64):
+                out = self._run(logits, lengths, tables, blocks_per_row)
+                self._check_set(logits, lengths, tables, out)
+            legacy = fast_topk_transform_fused(
+                score=logits,
+                lengths=lengths,
+                page_table_size_1=tables,
+                cu_seqlens_q=torch.arange(rows + 1, dtype=torch.int32, device="cuda"),
+                topk=TOPK,
+                row_starts=None,
+            )
+            # no ties in randn rows: the set is unique, so the slots must agree
+            self.assertTrue(torch.equal(out.sort(1).values, legacy.sort(1).values))
+
+    def test_short_rows_emit_every_position(self):
+        lens = [0, 1, 2047, 2048, 2049, 70_000]
+        rows, width = len(lens), max(lens)
+        logits = torch.randn(rows, width, device="cuda")
+        lengths = torch.tensor(lens, dtype=torch.int32, device="cuda")
+        tables = self._tables(rows, width, 7)
+        out = self._run(logits, lengths, tables)
+        self._check_set(logits, lengths, tables, out)
+
+    def test_threshold_ties_never_displace_a_larger_key(self):
+        """Over 2048 keys in the threshold's fp16 bin take the global radix
+        refine; its last round emitted the keys equal to the 2048th value in the
+        same pass as the larger ones, so a tie could take a larger key's slot."""
+        rows, n = 4, 300_000
+        torch.manual_seed(3)
+        clustered = 1.0 + torch.rand(rows, n, device="cuda") * 1e-3
+        integers = torch.randint(0, 7, (rows, n), device="cuda").float()
+        lengths = torch.full((rows,), n, dtype=torch.int32, device="cuda")
+        tables = self._tables(rows, n, 3)
+        for logits in (clustered, integers):
+            out = self._run(logits, lengths, tables)
+            self._check_set(logits, lengths, tables, out)
+
+    def test_masked_keys_fill_the_row_last(self):
+        n = 100_000
+        logits = torch.full((1, n), float("-inf"), device="cuda")
+        finite = torch.randperm(n, device="cuda")[:1500]
+        logits[0, finite] = torch.randn(1500, device="cuda")
+        lengths = torch.tensor([n], dtype=torch.int32, device="cuda")
+        tables = self._tables(1, n, 5)
+        out = self._run(logits, lengths, tables)
+        self._check_set(logits, lengths, tables, out)
+
+    def test_graph_replay_matches_eager(self):
+        rows, width = 8, 200_000
+        logits = torch.randn(rows, width, device="cuda")
+        lengths = torch.full((rows,), width, dtype=torch.int32, device="cuda")
+        tables = self._tables(rows, width, 11)
+        self._run(logits, lengths, tables)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = self.topk.topk_from_logits(
+                logits,
+                lengths,
+                tables,
+                self.ghist,
+                self.cursor,
+                self.cand_idx,
+                self.cand_val,
+                32,
+            )
+        logits.copy_(torch.randn(rows, width, device="cuda"))
+        lengths.copy_(torch.arange(150_000, 150_000 + rows, device="cuda"))
+        graph.replay()
+        eager = self._run(logits, lengths, tables)
+        self.assertTrue(torch.equal(captured.sort(1).values, eager.sort(1).values))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -97,5 +97,130 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
                 )
 
 
+class TestFp4DecodeTopkGate(CustomTestCase):
+    def test_fp4_topk_workspace_only_for_fp4_index_k_on_one_dcp_rank(self):
+        """fp4_decode_topk serves only the FP4 indexer's DCP1 decode / verify, so the
+        workspace, allocated before the pools are sized, is not built elsewhere."""
+        from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+        from sglang.srt.runtime_context import get_parallel
+
+        config = SimpleNamespace(max_position_embeddings=4096)
+        for fp4_index_k, dcp_size, reaches_hardware_check in (
+            (True, 1, True),
+            (True, 2, False),
+            (False, 1, False),
+        ):
+            indexer = SimpleNamespace(fp4_index_k=fp4_index_k, index_topk=2048)
+            with (
+                get_parallel().override(attn_dcp_size=dcp_size),
+                patch(
+                    "sglang.srt.layers.attention.dsa.gfx950_fused_indexer.supported_hardware",
+                    return_value=False,
+                ) as hardware,
+            ):
+                self.assertIsNone(dsa_indexer_hip.fp4_topk_workspace(indexer, config))
+            self.assertEqual(hardware.called, reaches_hardware_check)
+
+    def test_fp4_decode_topk_runs_only_in_place_of_the_legacy_fused_kernel(self):
+        """The one-launch top-k reads page_table_1 row r for logits row r and
+        returns transformed slots: what the legacy fused PAGED transform returns
+        for decode and verify, whose cu_seqlens_q is an arange, and nothing else
+        (draft-extend rows, unfused or v2 top-k, oversized batches)."""
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+        from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+            DSATopKBackend,
+            TopkTransformMethod,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        rows, width = 8, 256
+        workspace = dsa_indexer_hip.Fp4TopkWorkspace(
+            ghist=torch.zeros(16, 1, dtype=torch.int32),
+            cursor=torch.zeros(16, 32, dtype=torch.int32),
+            cand_idx=torch.zeros(16, 512, dtype=torch.int32),
+            cand_val=torch.zeros(16, 512),
+        )
+        indexer = SimpleNamespace(_fp4_topk=workspace)
+        logits = torch.zeros(rows, width)
+        row_ends = torch.full((rows,), width, dtype=torch.int32)
+        page_table_1 = torch.zeros(rows, width, dtype=torch.int32)
+
+        def meta(**changes):
+            fields = dict(
+                force_unfused_topk=False,
+                topk_transform_method=TopkTransformMethod.PAGED,
+                topk_backend=DSATopKBackend.SGL_KERNEL,
+                get_page_table_1=lambda: page_table_1,
+            )
+            fields.update(changes)
+            return SimpleNamespace(**fields)
+
+        def batch(mode):
+            return SimpleNamespace(forward_mode=mode)
+
+        calls = []
+
+        def fake_topk(*args):
+            calls.append(args)
+            return "slots"
+
+        decode = batch(ForwardMode.DECODE)
+        with (
+            envs.SGLANG_OPT_USE_TOPK_V2.override(False),
+            patch(
+                "sglang.kernels.ops.attention.dsa.hip_gfx950.topk.topk_from_logits",
+                side_effect=fake_topk,
+            ),
+        ):
+            for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+                self.assertEqual(
+                    dsa_indexer_hip.fp4_decode_topk(
+                        indexer, batch(mode), meta(), logits, row_ends
+                    ),
+                    "slots",
+                )
+            # slots through page_table_1, keys only below the lengths the scorer wrote
+            self.assertIs(calls[0][2], page_table_1)
+            self.assertIs(calls[0][1], row_ends)
+            declined = [
+                (batch(ForwardMode.DRAFT_EXTEND_V2), meta(), logits),
+                (batch(ForwardMode.EXTEND), meta(), logits),
+                (decode, meta(force_unfused_topk=True), logits),
+                (
+                    decode,
+                    meta(topk_transform_method=TopkTransformMethod.RAGGED),
+                    logits,
+                ),
+                (decode, meta(topk_backend=DSATopKBackend.FLASHINFER), logits),
+                (decode, meta(get_page_table_1=lambda: None), logits),
+                (decode, meta(get_page_table_1=lambda: page_table_1[:4]), logits),
+                (decode, meta(), torch.zeros(17, width)),
+                (decode, meta(), torch.zeros(rows, 1024)),
+            ]
+            for fb, md, lg in declined:
+                self.assertIsNone(
+                    dsa_indexer_hip.fp4_decode_topk(indexer, fb, md, lg, row_ends)
+                )
+            with envs.SGLANG_DSA_FUSE_TOPK.override(False):
+                self.assertIsNone(
+                    dsa_indexer_hip.fp4_decode_topk(
+                        indexer, decode, meta(), logits, row_ends
+                    )
+                )
+            with envs.SGLANG_OPT_USE_TOPK_V2.override(True):
+                self.assertIsNone(
+                    dsa_indexer_hip.fp4_decode_topk(
+                        indexer, decode, meta(), logits, row_ends
+                    )
+                )
+            self.assertIsNone(
+                dsa_indexer_hip.fp4_decode_topk(
+                    SimpleNamespace(_fp4_topk=None), decode, meta(), logits, row_ends
+                )
+            )
+        self.assertEqual(len(calls), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

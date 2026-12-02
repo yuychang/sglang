@@ -79,6 +79,8 @@ constexpr uint32_t RC_ARR = 4u;   // arrival counter (own dword)
 // not a barrier more than one block may pass: whoever reset it would race the
 // blocks still spinning on it.
 constexpr uint32_t RC_DEP = 5u;
+// Arrival counter of the histogram barrier (SELF_HIST), reset with the others.
+constexpr uint32_t RC_HARR = 6u;
 
 // PTMODE 2 stages a window of the page table in LDS.  A block's slice is
 // contiguous, so every position it can emit lies in one span of the table.
@@ -246,11 +248,17 @@ __device__ __forceinline__ uint32_t wave_suffix_sum(uint32_t v) {
   return v;
 }
 
+// A histogram bin another block of this launch added to: read past the L2.
+__device__ __forceinline__ uint32_t ld_bin(const uint32_t* p) {
+  return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+
 // The same threshold as find_thr<HIST_BINS>, from two levels, bit-identical.
 // A histogram written without its coarse summary fails silently, so lane 0's
 // suffix sum must equal row_len; on mismatch return HIER_BAD.
 constexpr uint32_t HIER_BAD = 0xFFFFFFFFu;
 
+template <bool COHERENT = false>
 __device__ __forceinline__ uint32_t
 find_thr_hier_impl(const uint32_t* __restrict__ gh, uint32_t want, uint32_t crs, uint32_t total_must_be) {
   const uint32_t lane = threadIdx.x & (WAVE - 1u);
@@ -272,7 +280,8 @@ find_thr_hier_impl(const uint32_t* __restrict__ gh, uint32_t want, uint32_t crs,
 
   // level 2 -- the FINE_PER_CRS fine bins under coarse bin j.  Lanes past the
   // group contribute 0, so they can never satisfy the predicate (want2 >= 1).
-  const uint32_t f = (lane < FINE_PER_CRS) ? gh[j * FINE_PER_CRS + lane] : 0u;
+  const uint32_t* fine = gh + j * FINE_PER_CRS + lane;
+  const uint32_t f = (lane < FINE_PER_CRS) ? (COHERENT ? ld_bin(fine) : *fine) : 0u;
   const uint32_t sf = wave_suffix_sum(f);
   uint32_t sfn = __shfl_down(sf, 1, WAVE);
   if (lane == WAVE - 1u) {
@@ -540,7 +549,41 @@ __device__ __forceinline__ void stage_pt_window(
   }
 }
 
-template <int PTMODE, bool PRANK = false, int PBLK = 0>
+// Add this block's LDS histogram into the row's ghist, the coarse summary and the
+// nonzero fine bins only, as paged_mqa_logits.cuh's epilogue does.
+__device__ __forceinline__ void flush_hist(const uint32_t* __restrict__ s_hist, uint32_t* __restrict__ gh) {
+  constexpr uint32_t PER = HIST_BINS / BS;
+  constexpr uint32_t CSH = HIST_BITS - CBITS;
+  constexpr uint32_t GRP = BS / CBINS;
+  static_assert(HIST_BINS % BS == 0 && BS >= CBINS, "each thread owns a whole run of bins");
+  static_assert(PER <= CBINS && (FINE_PER_CRS % PER) == 0, "a thread's run must sit inside one coarse bin");
+  const uint32_t tx = threadIdx.x;
+  const uint32_t g0 = tx * PER;
+  uint32_t acc = 0u;
+#pragma unroll
+  for (uint32_t j = 0; j < PER; ++j) {
+    acc += s_hist[g0 + j];
+  }
+#pragma unroll
+  for (uint32_t o = GRP >> 1; o >= 1u; o >>= 1) {
+    acc += __shfl_down(acc, o, WAVE);
+  }
+  if ((tx & (GRP - 1u)) == 0u && acc) {
+    atomicAdd(&gh[GH_CRS_OFF + (g0 >> CSH)], acc);
+  }
+  // A row has at most 2^31 keys, so the low word of a pair never carries.
+  for (uint32_t i = tx; i < HIST_BINS / 2u; i += BS) {
+    const unsigned long long vv = (unsigned long long)s_hist[2u * i] | ((unsigned long long)s_hist[2u * i + 1u] << 32);
+    if (vv) {
+      atomicAdd((unsigned long long*)(gh + 2u * i), vv);
+    }
+  }
+}
+
+// SELF_HIST: the row histogram is built here, from the logits, behind a barrier
+// of the row's G blocks, instead of by paged_mqa_logits.cuh; all G blocks must be
+// co-resident (prank_resident_ok), which is why it requires PRANK.
+template <int PTMODE, bool PRANK = false, int PBLK = 0, bool SELF_HIST = false>
 __global__ __launch_bounds__(BS) void k_scatter(
     const float* __restrict__ logits,
     const int32_t* __restrict__ row_ends,
@@ -556,6 +599,7 @@ __global__ __launch_bounds__(BS) void k_scatter(
     uint32_t page_mask,
     uint32_t cap,
     uint32_t G) {
+  static_assert(PRANK || !SELF_HIST, "the histogram barrier needs the row's blocks co-resident");
   // Three working sets with disjoint lifetimes share one 16 KB block: the flat
   // histogram, then the staging buffers, then the refinement's keys and slots.
   // s_radix stays separate -- it is live at the same time as the keys.
@@ -596,9 +640,14 @@ __global__ __launch_bounds__(BS) void k_scatter(
   const uint32_t tx = threadIdx.x;
 
   const int32_t rl_s = row_ends[row];
+  const uint32_t* const crs_ptr = (const uint32_t*)ghist + (size_t)row * GH_STRIDE + GH_CRS_OFF + (tx & (WAVE - 1u));
   // Issued before row_ends comes back: the address depends only on blockIdx.
-  // Later would serialise row_ends -> coarse bins -> fine group.
-  const uint32_t pre_crs = ((const uint32_t*)ghist)[(size_t)row * GH_STRIDE + GH_CRS_OFF + (threadIdx.x & (WAVE - 1u))];
+  // Later would serialise row_ends -> coarse bins -> fine group.  Under
+  // SELF_HIST the histogram is not built yet; it is read after its barrier.
+  uint32_t pre_crs = 0u;
+  if constexpr (!SELF_HIST) {
+    pre_crs = *crs_ptr;
+  }
   // row_ends is device data, so no host check can bound it.  Unclamped, an
   // oversized row reads past its page table, and under PTMODE 2 past s_pt --
   // which stays inside LDS and so returns garbage rather than faulting.
@@ -633,16 +682,40 @@ __global__ __launch_bounds__(BS) void k_scatter(
     stage_pt_window(s_pt, page_table + (int64_t)row * pt_stride, sl, pt_base, page_bits);
   }
 
-  const uint32_t* __restrict__ gh = (const uint32_t*)ghist + (size_t)row * GH_STRIDE;
+  const float* __restrict__ in = logits + (int64_t)row * lg_stride;
+  uint32_t* const gh_row = ghist + (size_t)row * GH_STRIDE;
+  if constexpr (SELF_HIST) {
+    for (uint32_t i = tx; i < HIST_BINS; i += BS) {
+      s_hist[i] = 0u;
+    }
+    __syncthreads();
+    scan_slice(in, sl, [&](float v, uint32_t) { hist_add_agg(s_hist, order_key16(v) >> LOW_BITS); });
+    __syncthreads();
+    flush_hist(s_hist, gh_row);
+    // Release as the candidate exchange below does: the atomics retire at the
+    // coherent point before this block arrives.
+    __builtin_amdgcn_s_waitcnt(/*vmcnt(0)*/ 0x0f70);
+    __syncthreads();
+    if (tx == 0) {
+      __hip_atomic_fetch_add((uint32_t*)&rc[RC_HARR], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      while (__hip_atomic_load((uint32_t*)&rc[RC_HARR], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < G) {
+        __builtin_amdgcn_s_sleep(2);
+      }
+    }
+    __syncthreads();
+    pre_crs = ld_bin(crs_ptr);
+  }
+
+  const uint32_t* __restrict__ gh = gh_row;
   // Issued before the barrier so its two dependent loads overlap the
   // page-table window staging above.  Needs neither LDS nor a barrier.
-  const uint32_t thr_h = find_thr_hier_impl(gh, TOPK, pre_crs, row_len);
+  const uint32_t thr_h = find_thr_hier_impl<SELF_HIST>(gh, TOPK, pre_crs, row_len);
   // The flat histogram is the fallback only.  Block-uniform.
   const bool need_flat = (thr_h == HIER_BAD);
 
   if (need_flat) {
     for (uint32_t i = tx; i < HIST_BINS; i += BS) {
-      s_hist[i] = gh[i];
+      s_hist[i] = SELF_HIST ? ld_bin(&gh[i]) : gh[i];
     }
   }
   if (tx == 0) {
@@ -660,7 +733,6 @@ __global__ __launch_bounds__(BS) void k_scatter(
 
   const uint32_t thr = need_flat ? s_thr : thr_h;
 
-  const float* __restrict__ in = logits + (int64_t)row * lg_stride;
   const int32_t* __restrict__ pt = page_table + (int64_t)row * pt_stride;
   int32_t* __restrict__ o = out + (size_t)row * TOPK;
   int32_t* __restrict__ ci = cand_idx + (size_t)row * cap;
@@ -850,6 +922,9 @@ __global__ __launch_bounds__(BS) void k_scatter(
         rc[RC_CAND] = 0;
         rc[RC_ARR] = 0;
         rc[RC_DEP] = 0;
+        if constexpr (SELF_HIST) {
+          rc[RC_HARR] = 0;
+        }
       }
     }
   }
@@ -893,12 +968,19 @@ inline bool prank_resident_ok(const void* fn, int blocks_per_row, int rows) {
 }
 }  // namespace dsa_gfx950::topk
 
-struct TopKTransformKernel {
+/// The checked arguments of one k_scatter launch.
+struct ScatterLaunch {
+  dim3 grid;
+  hipStream_t stream;
+  int64_t lg_stride, pt_stride;
+  uint32_t page_bits, page_mask, cap, G;
+  bool use_pt_window;
+
   /// PTMODE 2 stages a per-block page-table window in LDS.  Page-table strides
   /// too wide for that fixed window use the numerically identical PTMODE 0
   /// global-gather specialization instead.
-  static void
-  run(const tvm::ffi::TensorView logits,
+  static ScatterLaunch prepare(
+      const tvm::ffi::TensorView logits,
       const tvm::ffi::TensorView row_ends,
       const tvm::ffi::TensorView page_table,
       const tvm::ffi::TensorView out,
@@ -949,7 +1031,9 @@ struct TopKTransformKernel {
     RuntimeCheck(
         is_type<int32_t>(row_ends.dtype()) && row_ends.is_contiguous() && row_ends.numel() >= R,
         "row_ends must be a contiguous int32 tensor with one entry per row");
-    RuntimeCheck(page_table.dim() == 2 && page_table.size(0) >= R, "page_table must be [>=rows, width]");
+    RuntimeCheck(
+        page_table.dim() == 2 && page_table.size(0) >= R && page_table.stride(1) == 1,
+        "page_table must be [>=rows, width] with unit-stride rows");
     RuntimeCheck(
         cand_val.dim() == 2 && cand_val.size(0) >= R && cand_val.size(1) >= cap,
         "cand_val must be at least as wide as cand_idx (",
@@ -989,37 +1073,105 @@ struct TopKTransformKernel {
     const bool use_pt_window =
         (PTS + static_cast<int64_t>(G) - 1) / static_cast<int64_t>(G) + 2 <= static_cast<int64_t>(impl::PT_WIN);
 
-    const auto stream = LaunchKernel::resolve_device(logits.device());
-    dim3 grid(static_cast<unsigned>(G), static_cast<unsigned>(R), 1);
-    dim3 blk(impl::BS, 1, 1);
-#define SGL_DSA_SCATTER_ARGS                                                                                 \
-  grid, blk, 0, stream, static_cast<fp32_t*>(logits.data_ptr()), static_cast<int32_t*>(row_ends.data_ptr()), \
-      static_cast<int32_t*>(page_table.data_ptr()), static_cast<int32_t*>(out.data_ptr()),                   \
-      static_cast<uint32_t*>(ghist.data_ptr()), static_cast<int32_t*>(cursor.data_ptr()),                    \
-      static_cast<int32_t*>(cand_idx.data_ptr()), static_cast<fp32_t*>(cand_val.data_ptr()), L, PTS, PB, PM, \
-      static_cast<uint32_t>(cap), G
+    return ScatterLaunch{
+        dim3(static_cast<unsigned>(G), static_cast<unsigned>(R), 1),
+        LaunchKernel::resolve_device(logits.device()),
+        L,
+        PTS,
+        PB,
+        PM,
+        static_cast<uint32_t>(cap),
+        G,
+        use_pt_window};
+  }
+};
+
+#define SGL_DSA_SCATTER_ARGS                                                                      \
+  s.grid, dim3(dsa_gfx950::topk::BS, 1, 1), 0, s.stream, static_cast<fp32_t*>(logits.data_ptr()), \
+      static_cast<int32_t*>(row_ends.data_ptr()), static_cast<int32_t*>(page_table.data_ptr()),   \
+      static_cast<int32_t*>(out.data_ptr()), static_cast<uint32_t*>(ghist.data_ptr()),            \
+      static_cast<int32_t*>(cursor.data_ptr()), static_cast<int32_t*>(cand_idx.data_ptr()),       \
+      static_cast<fp32_t*>(cand_val.data_ptr()), s.lg_stride, s.pt_stride, s.page_bits, s.page_mask, s.cap, s.G
+
+struct TopKTransformKernel {
+  /// The top-k of paged_mqa_logits.cuh's logits, from the histogram it built.
+  static void
+  run(const tvm::ffi::TensorView logits,
+      const tvm::ffi::TensorView row_ends,
+      const tvm::ffi::TensorView page_table,
+      const tvm::ffi::TensorView out,
+      const tvm::ffi::TensorView ghist,
+      const tvm::ffi::TensorView cursor,
+      const tvm::ffi::TensorView cand_idx,
+      const tvm::ffi::TensorView cand_val,
+      int64_t g_per_row,
+      int64_t page_size) {
+    using namespace host;
+    namespace impl = dsa_gfx950::topk;
+    const ScatterLaunch s = ScatterLaunch::prepare(
+        logits, row_ends, page_table, out, ghist, cursor, cand_idx, cand_val, g_per_row, page_size);
+    const int G = static_cast<int>(s.G);
+    const int R = static_cast<int>(s.grid.y);
 
     // The persistent-rank tail finishes the exact rank behind a row barrier, so
     // its blocks must be co-resident.  When they would not be, the ordinary
     // kernel-boundary form is launched instead and the selector cannot hang.
-    if (use_pt_window &&
-        impl::prank_resident_ok(
-            reinterpret_cast<const void*>(impl::k_scatter<2, true, 16>), static_cast<int>(G), static_cast<int>(R))) {
+    if (s.use_pt_window && impl::prank_resident_ok(reinterpret_cast<const void*>(impl::k_scatter<2, true, 16>), G, R)) {
       hipLaunchKernelGGL((impl::k_scatter<2, true, 16>), SGL_DSA_SCATTER_ARGS);
-    } else if (use_pt_window) {
+    } else if (s.use_pt_window) {
       hipLaunchKernelGGL((impl::k_scatter<2>), SGL_DSA_SCATTER_ARGS);
-    } else if (impl::prank_resident_ok(
-                   reinterpret_cast<const void*>(impl::k_scatter<0, true, 16>),
-                   static_cast<int>(G),
-                   static_cast<int>(R))) {
+    } else if (impl::prank_resident_ok(reinterpret_cast<const void*>(impl::k_scatter<0, true, 16>), G, R)) {
       hipLaunchKernelGGL((impl::k_scatter<0, true, 16>), SGL_DSA_SCATTER_ARGS);
     } else {
       hipLaunchKernelGGL((impl::k_scatter<0>), SGL_DSA_SCATTER_ARGS);
     }
     RuntimeDeviceCheck();
-#undef SGL_DSA_SCATTER_ARGS
   }
 };
+
+struct TopKFromLogitsKernel {
+  /// The top-k of any [rows, width] fp32 logits in one launch: the row
+  /// histogram is built in-kernel behind a barrier of the row's G blocks.
+  static void
+  run(const tvm::ffi::TensorView logits,
+      const tvm::ffi::TensorView row_ends,
+      const tvm::ffi::TensorView page_table,
+      const tvm::ffi::TensorView out,
+      const tvm::ffi::TensorView ghist,
+      const tvm::ffi::TensorView cursor,
+      const tvm::ffi::TensorView cand_idx,
+      const tvm::ffi::TensorView cand_val,
+      int64_t g_per_row,
+      int64_t page_size) {
+    using namespace host;
+    namespace impl = dsa_gfx950::topk;
+    const ScatterLaunch s = ScatterLaunch::prepare(
+        logits, row_ends, page_table, out, ghist, cursor, cand_idx, cand_val, g_per_row, page_size);
+    const int G = static_cast<int>(s.G);
+    const int R = static_cast<int>(s.grid.y);
+    // Every block of a row spins on the histogram barrier, so unlike the PRANK
+    // refine alone there is no non-resident fallback: the caller sizes G.
+    if (s.use_pt_window) {
+      RuntimeCheck(
+          impl::prank_resident_ok(reinterpret_cast<const void*>(impl::k_scatter<2, true, 16, true>), G, R),
+          "rows x g_per_row blocks would not be co-resident: ",
+          R,
+          " x ",
+          G);
+      hipLaunchKernelGGL((impl::k_scatter<2, true, 16, true>), SGL_DSA_SCATTER_ARGS);
+    } else {
+      RuntimeCheck(
+          impl::prank_resident_ok(reinterpret_cast<const void*>(impl::k_scatter<0, true, 16, true>), G, R),
+          "rows x g_per_row blocks would not be co-resident: ",
+          R,
+          " x ",
+          G);
+      hipLaunchKernelGGL((impl::k_scatter<0, true, 16, true>), SGL_DSA_SCATTER_ARGS);
+    }
+    RuntimeDeviceCheck();
+  }
+};
+#undef SGL_DSA_SCATTER_ARGS
 
 struct TopKHistStride {
   /// Row stride of the ghist workspace = fine bins + the coarse summary.

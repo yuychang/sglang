@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import functools
 import logging
-from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.attention.dsa import (
@@ -13,6 +14,7 @@ from sglang.kernels.ops.attention.dsa import (
     aiter_paged_mqa_logits_verify,
 )
 from sglang.kernels.ops.attention.fla.layernorm_gated import rms_norm_gated
+from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import get_dcp_lens
 from sglang.srt.layers.layernorm import LayerNorm
 from sglang.srt.utils import is_gfx95_supported, print_info_once
@@ -243,6 +245,7 @@ def init_indexer_hip(indexer, config) -> None:
     if _is_gfx95:
         indexer.rocm_nope_prologue = make_rocm_nope_prologue(indexer)
     indexer._hist_topk = hist_topk_workspace(indexer, config)
+    indexer._fp4_topk = fp4_topk_workspace(indexer, config)
     # pick the prefill logits kernel now, not inside a graph capture
     _prefill_mqa_logits_fn()
 
@@ -535,6 +538,106 @@ def fp4_request_rows(
         ),
     )
     return tables, starts
+
+
+# Rows the one-launch FP4 top-k takes: all of a row's blocks must be co-resident,
+# and 16 rows x 32 blocks fill two blocks per CU.
+_FP4_TOPK_MAX_ROWS = 16
+
+
+class Fp4TopkWorkspace(msgspec.Struct, frozen=True):
+    """The one-launch FP4 top-k's scratch for _FP4_TOPK_MAX_ROWS rows of up to
+    max_cols logits, shared by every layer."""
+
+    ghist: torch.Tensor
+    cursor: torch.Tensor
+    cand_idx: torch.Tensor
+    cand_val: torch.Tensor
+
+
+_FP4_TOPK_WORKSPACES: Dict[int, Fp4TopkWorkspace] = {}
+
+
+def fp4_topk_workspace(indexer, config) -> Optional[Fp4TopkWorkspace]:
+    """The gfx950 one-launch top-k's workspace, allocated before the pools are
+    sized, or None where it does not run."""
+    from sglang.kernels.ops.attention.dsa.hip_gfx950 import loader
+    from sglang.kernels.ops.attention.dsa.hip_gfx950 import topk as hip_topk
+    from sglang.srt.layers.attention.dsa.gfx950_fused_indexer import (
+        supported_hardware,
+    )
+    from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_row_width
+    from sglang.srt.runtime_context import get_parallel
+
+    # fp4_decode_topk serves only the FP4 indexer's DCP1 decode / verify top-k
+    if not (indexer.fp4_index_k and get_parallel().attn_dcp_size == 1):
+        return None
+    if not (supported_hardware() and indexer.index_topk == hip_topk.TOPK):
+        return None
+    if loader.topk_module_or_none() is None:
+        return None
+    device = torch.cuda.current_device()
+    workspace = _FP4_TOPK_WORKSPACES.get(device)
+    if workspace is None:
+        # the req_to_token row width, then 4 more pages of slack
+        width = get_req_to_token_row_width(config.max_position_embeddings)
+        max_cols = (-(-width // 64) + 4) * 64
+        rows = _FP4_TOPK_MAX_ROWS
+        workspace = Fp4TopkWorkspace(
+            ghist=torch.zeros(
+                (rows, hip_topk.hist_stride()), dtype=torch.int32, device=device
+            ),
+            cursor=torch.zeros((rows, 32), dtype=torch.int32, device=device),
+            cand_idx=torch.empty((rows, max_cols), dtype=torch.int32, device=device),
+            cand_val=torch.empty((rows, max_cols), dtype=torch.float32, device=device),
+        )
+        _FP4_TOPK_WORKSPACES[device] = workspace
+        print_info_once("DSA indexer: gfx950 one-launch FP4 decode top-k")
+    return workspace
+
+
+def fp4_decode_topk(
+    indexer, forward_batch, metadata, logits: torch.Tensor, row_ends: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """metadata.topk_transform's slots for a DCP1 decode / verify batch from one
+    gfx950 launch instead of the legacy fused kernel's memset and four, or None
+    where that kernel runs."""
+    from sglang.kernels.ops.attention.dsa.hip_gfx950 import topk as hip_topk
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+
+    workspace = indexer._fp4_topk
+    if workspace is None:
+        return None
+    mode = forward_batch.forward_mode
+    if not (mode.is_decode_or_idle() or mode.is_target_verify()):
+        return None
+    if metadata.force_unfused_topk or not envs.SGLANG_DSA_FUSE_TOPK.get():
+        return None
+    if metadata.topk_transform_method != TopkTransformMethod.PAGED:
+        return None
+    backend = metadata.topk_backend
+    if not backend.is_sgl_kernel() or backend.should_use_topk_v2():
+        return None
+    # decode and verify map row r to page_table_1 row r (cu_seqlens_q is an arange)
+    page_table_1 = metadata.get_page_table_1()
+    rows, width = logits.shape
+    if page_table_1 is None or page_table_1.shape[0] < rows:
+        return None
+    if not 1 <= rows <= workspace.ghist.shape[0]:
+        return None
+    if width > workspace.cand_idx.shape[1]:
+        return None
+    return hip_topk.topk_from_logits(
+        logits,
+        row_ends,
+        page_table_1,
+        workspace.ghist,
+        workspace.cursor,
+        workspace.cand_idx,
+        workspace.cand_val,
+        # 512 blocks either way; 64 a row measured faster at 8 rows
+        64 if rows <= 8 else 32,
+    )
 
 
 def fp4_topk_paged(
