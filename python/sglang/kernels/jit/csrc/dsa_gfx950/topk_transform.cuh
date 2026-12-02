@@ -373,11 +373,7 @@ __device__ __forceinline__ void refine_core(
       if (!in_play) {
         continue;
       }
-      const uint32_t bin = (key >> sh) & 0xFFu;
-      // Last round: survivors in the threshold bin are numerically equal,
-      // so any of them is a correct answer.  The TopK bound on the cursor
-      // enforces the quota.
-      if (bin > thr || (bin == thr && r == 3)) {
+      if (((key >> sh) & 0xFFu) > thr) {
         const uint32_t p = atomicAdd(s_emit, 1u);
         if (p < TOPK) {
           o[p] = IN_LDS ? s_slot[i] : ld_idx(&ci[i]);
@@ -385,6 +381,22 @@ __device__ __forceinline__ void refine_core(
       }
     }
     __syncthreads();
+    if (r == 3) {
+      // Survivors in the last threshold bin are numerically equal, so any of
+      // them is a correct answer, but only behind every winner: in the same
+      // pass a tie could take the slot of a larger key.  The TopK bound on
+      // the cursor enforces the quota.
+      for (uint32_t i = tx; i < n; i += BS) {
+        const uint32_t key = IN_LDS ? s_key[i] : order_key32(ld_val(&cv[i]));
+        if (key == (prefix | thr)) {
+          const uint32_t p = atomicAdd(s_emit, 1u);
+          if (p < TOPK) {
+            o[p] = IN_LDS ? s_slot[i] : ld_idx(&ci[i]);
+          }
+        }
+      }
+      __syncthreads();
+    }
 
     prefix |= (thr << sh);
     remain -= abv;
