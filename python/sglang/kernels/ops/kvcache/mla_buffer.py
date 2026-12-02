@@ -430,17 +430,18 @@ def _set_mla_kv_buffer_fp8_ds_mla_kernel(
     if (loc == reserved_skip_index) | (loc % DCP_WORLD_SIZE != DCP_RANK):
         return
     row = loc // DCP_WORLD_SIZE * ROW_BYTES
+    # the branches name their offsets apart: Triton merges a name both assign
     if blk < NUM_NOPE_BLOCKS:
-        offs = blk * 128 + tl.arange(0, 128)
-        y = tl.load(k_nope_ptr + token * k_nope_stride + offs).to(tl.float32)
+        nope_offs = blk * 128 + tl.arange(0, 128)
+        y = tl.load(k_nope_ptr + token * k_nope_stride + nope_offs).to(tl.float32)
         y_q, y_s = fp8_ds_mla_quant_tile(y, FP8_MIN, FP8_MAX, SCALE_UE8M0)
-        tl.store(nope_q_ptr + row + offs, y_q.to(nope_q_ptr.dtype.element_ty))
+        tl.store(nope_q_ptr + row + nope_offs, y_q.to(nope_q_ptr.dtype.element_ty))
         tl.store(nope_s_ptr + row // 4 + blk, y_s)
     else:
-        offs = tl.arange(0, DIM_ROPE)
+        rope_offs = tl.arange(0, DIM_ROPE)
         tl.store(
-            rope_ptr + row // 2 + offs,
-            tl.load(k_rope_ptr + token * k_rope_stride + offs),
+            rope_ptr + row // 2 + rope_offs,
+            tl.load(k_rope_ptr + token * k_rope_stride + rope_offs),
         )
 
 
