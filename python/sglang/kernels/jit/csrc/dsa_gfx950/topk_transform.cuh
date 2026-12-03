@@ -75,20 +75,19 @@ static_assert(RANK_CAP <= BS, "the parallel rank needs a thread per candidate");
 constexpr uint32_t RC_STRIDE = 32u;
 constexpr uint32_t RC_WIN = 0u;   // winners emitted so far
 constexpr uint32_t RC_CAND = 1u;  // candidates appended so far
-constexpr uint32_t RC_ARR = 4u;   // a split row's arrivals: the last one refines
 constexpr uint32_t RC_DEP = 5u;   // blocks done reading a row's counters: the last resets
 // A threshold bin over REF_CAP keys would leave the refinement streaming them
-// from global in one block, hundreds of us on clustered rows.  k_scatter only
-// counts such a row's bin on the keys' next SUB_BITS bits and records the bin;
-// k_refine scans it on the finer threshold those counts give.
+// from global in one block, hundreds of us on clustered rows.  k_scatter also
+// counts such a row's bin on the keys' next SUB_BITS bits, and k_refine's block 0
+// refines only the sub-bin that holds the cut.
 constexpr uint32_t SUB_BITS = 4u;
 constexpr uint32_t SUB_BINS = 1u << SUB_BITS;
 constexpr uint32_t SUB_SHIFT = LOW_BITS - SUB_BITS;
 static_assert(LOW_BITS >= SUB_BITS, "the sub-bins split the threshold bin's low key bits");
-constexpr uint32_t RC_THR = 6u;    // a split row's threshold bin + 1, else 0
-constexpr uint32_t RC_ABOVE = 7u;  // a split row's keys above that bin
-constexpr uint32_t RC_SUB = 16u;   // SUB_BINS counts, one 64-byte line
+constexpr uint32_t RC_THR = 6u;   // a split row's threshold bin + 1, else 0
+constexpr uint32_t RC_SUB = 16u;  // SUB_BINS counts, one 64-byte line
 static_assert(RC_SUB % 16u == 0u && RC_SUB + SUB_BINS <= RC_STRIDE, "the sub-bins must fit the row's counters");
+constexpr uint32_t CROWD_LOADS = 8u;
 
 // PTMODE 2 stages a window of the page table in LDS.  A block's slice is
 // contiguous, so every position it can emit lies in one span of the table.
@@ -313,14 +312,8 @@ __device__ __forceinline__ Thr find_thr_hier_impl(
   return Thr{j * FINE_PER_CRS + l, abv + __shfl(sfn, (int)l, WAVE), __shfl(f, (int)l, WAVE)};
 }
 
-// Exact refinement of the threshold bin + padding.
-
-__device__ __forceinline__ float ld_val(const float* p) {
-  return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-}
-__device__ __forceinline__ int32_t ld_idx(const int32_t* p) {
-  return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-}
+// Exact refinement of the threshold bin + padding.  The candidates are the
+// previous launch's, so plain loads see them.
 
 template <bool IN_LDS>
 __device__ __forceinline__ void refine_core(
@@ -345,7 +338,7 @@ __device__ __forceinline__ void refine_core(
     for (uint32_t i = tx; i < n; i += BS) {
       const uint32_t p = above + i;
       if (p < TOPK) {
-        o[p] = IN_LDS ? s_slot[i] : ld_idx(&ci[i]);
+        o[p] = IN_LDS ? s_slot[i] : ci[i];
       }
     }
     __syncthreads();
@@ -369,7 +362,7 @@ __device__ __forceinline__ void refine_core(
     __syncthreads();
 
     for (uint32_t i = tx; i < n; i += BS) {
-      const uint32_t key = IN_LDS ? s_key[i] : order_key32(ld_val(&cv[i]));
+      const uint32_t key = IN_LDS ? s_key[i] : order_key32(cv[i]);
       const bool in_play = (r == 0) || (((key >> (sh + 8u)) << (sh + 8u)) == prefix);
       if (in_play) {
         hist_add_agg(s_hist, (key >> sh) & 0xFFu);
@@ -397,7 +390,7 @@ __device__ __forceinline__ void refine_core(
     }
 
     for (uint32_t i = tx; i < n; i += BS) {
-      const uint32_t key = IN_LDS ? s_key[i] : order_key32(ld_val(&cv[i]));
+      const uint32_t key = IN_LDS ? s_key[i] : order_key32(cv[i]);
       const bool in_play = (r == 0) || (((key >> (sh + 8u)) << (sh + 8u)) == prefix);
       if (!in_play) {
         continue;
@@ -405,7 +398,7 @@ __device__ __forceinline__ void refine_core(
       if (((key >> sh) & 0xFFu) > thr) {
         const uint32_t p = atomicAdd(s_emit, 1u);
         if (p < TOPK) {
-          o[p] = IN_LDS ? s_slot[i] : ld_idx(&ci[i]);
+          o[p] = IN_LDS ? s_slot[i] : ci[i];
         }
       }
     }
@@ -416,11 +409,11 @@ __device__ __forceinline__ void refine_core(
       // pass a tie could take the slot of a larger key.  The TopK bound on
       // the cursor enforces the quota.
       for (uint32_t i = tx; i < n; i += BS) {
-        const uint32_t key = IN_LDS ? s_key[i] : order_key32(ld_val(&cv[i]));
+        const uint32_t key = IN_LDS ? s_key[i] : order_key32(cv[i]);
         if (key == (prefix | thr)) {
           const uint32_t p = atomicAdd(s_emit, 1u);
           if (p < TOPK) {
-            o[p] = IN_LDS ? s_slot[i] : ld_idx(&ci[i]);
+            o[p] = IN_LDS ? s_slot[i] : ci[i];
           }
         }
       }
@@ -443,58 +436,30 @@ __device__ __forceinline__ void refine_core(
   }
 }
 
-// Exact rank of the boundary candidates, bit-identical to the serial rank.
+// The refinement of n <= REF_CAP candidates in s_key / s_slot into o[above..),
+// *s_emit holding above.  Their exact rank is bit-identical to the serial rank.
 // Under PRANK the PB blocks of a row each rank every PB-th candidate.  Only the
 // i axis is partitioned -- rank_i sums over ALL j in EVERY block -- so a
 // candidate on a partition boundary is still ranked against the full set.
-template <bool PRANK = false>
-__device__ __forceinline__ void refine_row(
-    uint32_t row,
+template <bool PRANK>
+__device__ __forceinline__ void refine_lds(
+    uint32_t n,
     uint32_t above,
-    uint32_t n_raw,
-    uint32_t cap,
-    const int32_t* __restrict__ cand_idx,
-    const float* __restrict__ cand_val,
+    const int32_t* __restrict__ ci,
+    const float* __restrict__ cv,
     int32_t* __restrict__ o,
     uint32_t* __restrict__ s_hist,
     uint32_t* __restrict__ s_grp,
-    uint32_t* __restrict__ s_key,
-    int32_t* __restrict__ s_slot,
+    const uint32_t* __restrict__ s_key,
+    const int32_t* __restrict__ s_slot,
     uint32_t* s_thr,
     uint32_t* s_above,
     uint32_t* s_emit,
-    int32_t pre_slot,
-    float pre_val,
     uint32_t pb,
     uint32_t PB) {
   const uint32_t tx = threadIdx.x;
-  const int32_t* __restrict__ ci = cand_idx + (size_t)row * cap;
-  const float* __restrict__ cv = cand_val + (size_t)row * cap;
-
-  const uint32_t n = n_raw > cap ? cap : n_raw;
   const uint32_t remain = above < TOPK ? TOPK - above : 0u;
-
-  if (tx == 0) {
-    *s_emit = above;
-  }
-
-  const bool in_lds = (n <= REF_CAP);
-  if (in_lds) {
-    // The caller has already issued cand_idx[tx] / cand_val[tx] without
-    // waiting for `n`, collapsing row_ends -> cursor -> candidates into one
-    // round trip.
-    if (tx < n) {
-      s_key[tx] = order_key32(pre_val);
-      s_slot[tx] = pre_slot;
-    }
-    for (uint32_t i = tx + BS; i < n; i += BS) {
-      s_key[i] = order_key32(ld_val(&cv[i]));
-      s_slot[i] = ld_idx(&ci[i]);  // k_scatter already translated it
-    }
-  }
-  __syncthreads();
-
-  if (in_lds && n <= RANK_CAP && remain != 0 && n > remain) {
+  if (n <= RANK_CAP && remain != 0 && n > remain) {
     if constexpr (PRANK) {
       const uint32_t lane = tx & (WAVE - 1u);
       const uint32_t wv = tx / WAVE;
@@ -550,9 +515,63 @@ __device__ __forceinline__ void refine_row(
   } else if (PRANK && pb != 0u) {
     // The radix fallback emits through a shared cursor and pads o[..TOPK):
     // one block's work by construction, so the rest of the row returns here.
-  } else if (in_lds) {
-    refine_core<true>(n, above, remain, s_key, s_slot, cv, ci, o, s_hist, s_grp, s_thr, s_above, s_emit);
   } else {
+    refine_core<true>(n, above, remain, s_key, s_slot, cv, ci, o, s_hist, s_grp, s_thr, s_above, s_emit);
+  }
+}
+
+// A row's candidates into o[above..): loaded into LDS when they fit, else
+// refined straight from global by one block.
+template <bool PRANK = false>
+__device__ __forceinline__ void refine_row(
+    uint32_t row,
+    uint32_t above,
+    uint32_t n_raw,
+    uint32_t cap,
+    const int32_t* __restrict__ cand_idx,
+    const float* __restrict__ cand_val,
+    int32_t* __restrict__ o,
+    uint32_t* __restrict__ s_hist,
+    uint32_t* __restrict__ s_grp,
+    uint32_t* __restrict__ s_key,
+    int32_t* __restrict__ s_slot,
+    uint32_t* s_thr,
+    uint32_t* s_above,
+    uint32_t* s_emit,
+    int32_t pre_slot,
+    float pre_val,
+    uint32_t pb,
+    uint32_t PB) {
+  const uint32_t tx = threadIdx.x;
+  const int32_t* __restrict__ ci = cand_idx + (size_t)row * cap;
+  const float* __restrict__ cv = cand_val + (size_t)row * cap;
+
+  const uint32_t n = n_raw > cap ? cap : n_raw;
+
+  if (tx == 0) {
+    *s_emit = above;
+  }
+
+  const bool in_lds = (n <= REF_CAP);
+  if (in_lds) {
+    // The caller has already issued cand_idx[tx] / cand_val[tx] without
+    // waiting for `n`, collapsing row_ends -> cursor -> candidates into one
+    // round trip.
+    if (tx < n) {
+      s_key[tx] = order_key32(pre_val);
+      s_slot[tx] = pre_slot;
+    }
+    for (uint32_t i = tx + BS; i < n; i += BS) {
+      s_key[i] = order_key32(cv[i]);
+      s_slot[i] = ci[i];  // k_scatter already translated it
+    }
+  }
+  __syncthreads();
+
+  if (in_lds) {
+    refine_lds<PRANK>(n, above, ci, cv, o, s_hist, s_grp, s_key, s_slot, s_thr, s_above, s_emit, pb, PB);
+  } else if (!(PRANK && pb != 0u)) {
+    const uint32_t remain = above < TOPK ? TOPK - above : 0u;
     refine_core<false>(n, above, remain, s_key, s_slot, cv, ci, o, s_hist, s_grp, s_thr, s_above, s_emit);
   }
 }
@@ -693,8 +712,8 @@ __device__ __forceinline__ void scatter_slice(
         const unsigned long long old = atomicAdd((unsigned long long*)rc, 1ull << 32);
         const uint32_t q = (uint32_t)(old >> 32);
         if (q < cap) {
-          __hip_atomic_store(&ci[q], SLOT(gi), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-          __hip_atomic_store(&cv[q], v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+          ci[q] = SLOT(gi);
+          cv[q] = v;
         }
       }
     }
@@ -744,10 +763,136 @@ __device__ __forceinline__ void scatter_slice(
     if (i < cn) {
       const uint32_t q = (uint32_t)*s_cbase + i;
       if (q < cap) {
-        // A split row's last block reads them in the same launch.
-        __hip_atomic_store(&ci[q], cslot[u], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        __hip_atomic_store(&cv[q], cvalr[u], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        ci[q] = cslot[u];
+        cv[q] = cvalr[u];
       }
+    }
+  }
+}
+
+// scatter_slice for a threshold bin over REF_CAP keys, more than the staging
+// holds.  A first pass counts each thread's winners, its keys in the bin and
+// their SUB_BITS sub-bins; a block scan of the counts gives every thread its
+// own spans, and the second pass, which hands each thread the same keys, fills
+// them.  The candidates keep their row positions: k_refine translates only the
+// ones it emits.  The caller zeroes s_sub behind a barrier first.
+template <typename SlotFn>
+__device__ __forceinline__ void scatter_crowded(
+    const float* __restrict__ in,
+    Slice sl,
+    uint32_t thr,
+    SlotFn SLOT,
+    int32_t* __restrict__ rc,
+    int32_t* __restrict__ o,
+    int32_t* __restrict__ ci,
+    float* __restrict__ cv,
+    uint32_t cap,
+    uint32_t* __restrict__ s_sub,
+    unsigned long long* __restrict__ s_tot,
+    int32_t* s_wbase,
+    int32_t* s_cbase) {
+  const uint32_t tx = threadIdx.x;
+  const uint32_t lane = tx % WAVE;
+  const uint32_t wv = tx / WAVE;
+  uint32_t wn = 0u, cn = 0u;
+  scan_slice(in, sl, [&](float v, uint32_t) {
+    const uint32_t k = order_key16(v);
+    if ((k >> LOW_BITS) > thr) {
+      ++wn;
+    } else if ((k >> LOW_BITS) == thr) {
+      ++cn;
+      atomicAdd(&s_sub[(k >> SUB_SHIFT) & (SUB_BINS - 1u)], 1u);
+    }
+  });
+  // Packed as the row's counters are (candidates high), so the block total is
+  // the operand of the reserving atomic.
+  const unsigned long long mine = ((unsigned long long)cn << 32) | wn;
+  unsigned long long incl = mine;
+#pragma unroll
+  for (uint32_t d = 1; d < WAVE; d <<= 1) {
+    const unsigned long long t = __shfl_up(incl, d, WAVE);
+    if (lane >= d) {
+      incl += t;
+    }
+  }
+  if (lane == WAVE - 1u) {
+    s_tot[wv] = incl;
+  }
+  __syncthreads();
+  unsigned long long before = incl - mine, total = 0ull;
+#pragma unroll
+  for (uint32_t w = 0; w < NWAVE; ++w) {
+    const unsigned long long t = s_tot[w];
+    before += w < wv ? t : 0ull;
+    total += t;
+  }
+  if (tx == 0) {
+    const unsigned long long old = atomicAdd((unsigned long long*)rc, total);
+    *s_wbase = (int32_t)(uint32_t)old;
+    *s_cbase = (int32_t)(uint32_t)(old >> 32);
+  }
+  if (tx < SUB_BINS && s_sub[tx] != 0u) {
+    atomicAdd((uint32_t*)&rc[RC_SUB + tx], s_sub[tx]);
+  }
+  __syncthreads();
+  uint32_t p = (uint32_t)*s_wbase + (uint32_t)before;
+  uint32_t q = (uint32_t)*s_cbase + (uint32_t)(before >> 32);
+  scan_slice(in, sl, [&](float v, uint32_t gi) {
+    const uint32_t kb = order_key16(v) >> LOW_BITS;
+    if (kb > thr) {
+      if (p < TOPK) {
+        o[p] = SLOT(gi);
+      }
+      ++p;
+    } else if (kb == thr) {
+      if (q < cap) {
+        ci[q] = (int32_t)gi;
+        cv[q] = v;
+      }
+      ++q;
+    }
+  });
+}
+
+// k_refine's cut of a split row's candidates, NV of them a thread at a time:
+// keys above the sub-bin holding the boundary are winners, the ones in it go
+// to LDS.  A thread reserves each kind with one atomic, not one a key.
+template <uint32_t NV>
+__device__ __forceinline__ void cut_crowded(
+    const float (&v)[NV],
+    const int32_t (&s)[NV],
+    uint32_t live,
+    uint32_t sub_thr,
+    int32_t* __restrict__ o,
+    uint32_t* __restrict__ s_key,
+    int32_t* __restrict__ s_slot,
+    uint32_t* s_emit,
+    uint32_t* s_cnt) {
+  static_assert(NV <= 32u, "one mask bit a key");
+  uint32_t wm = 0u, cm = 0u;
+#pragma unroll
+  for (uint32_t j = 0; j < NV; ++j) {
+    const uint32_t sub = (order_key16(v[j]) >> SUB_SHIFT) & (SUB_BINS - 1u);
+    wm |= (sub > sub_thr ? 1u : 0u) << j;
+    cm |= (sub == sub_thr ? 1u : 0u) << j;
+  }
+  wm &= live;
+  cm &= live;
+  uint32_t p = wm != 0u ? atomicAdd(s_emit, (uint32_t)__popc(wm)) : 0u;
+  uint32_t q = cm != 0u ? atomicAdd(s_cnt, (uint32_t)__popc(cm)) : 0u;
+#pragma unroll
+  for (uint32_t j = 0; j < NV; ++j) {
+    if ((wm >> j) & 1u) {
+      if (p < TOPK) {
+        o[p] = s[j];
+      }
+      ++p;
+    } else if ((cm >> j) & 1u) {
+      if (q < REF_CAP) {
+        s_key[q] = order_key32(v[j]);
+        s_slot[q] = s[j];
+      }
+      ++q;
     }
   }
 }
@@ -771,10 +916,8 @@ struct SlotOf {
 
 // K2a: the threshold from the row histogram, then the scatter: winners to the
 // output, the threshold bin's keys to cand_idx / cand_val for k_refine.  A
-// threshold bin over REF_CAP keys would leave that refinement streaming them
-// from global in one block, hundreds of us on clustered rows, so such a row is
-// only counted here (see SUB_BITS); k_refine scans it on the finer threshold.
-// No block of either launch waits for another to start.
+// threshold bin over REF_CAP keys is also counted on its SUB_BITS sub-bins
+// (see SUB_BITS).  No block of either launch waits for another to start.
 template <int PTMODE>
 __global__ __launch_bounds__(BS) void k_scatter(
     const float* __restrict__ logits,
@@ -810,6 +953,7 @@ __global__ __launch_bounds__(BS) void k_scatter(
   __shared__ int32_t s_wbase, s_cbase;
   __shared__ int32_t s_pt[PTMODE == 2 ? PT_WIN : 1];
   __shared__ uint32_t s_sub[SUB_BINS];
+  __shared__ unsigned long long s_tot[NWAVE];
   uint32_t* const s_hist = s_pool.hist;
 
   const uint32_t row = blockIdx.y;
@@ -874,6 +1018,9 @@ __global__ __launch_bounds__(BS) void k_scatter(
     s_wcnt = 0;
     s_ccnt = 0;
   }
+  if (tx < SUB_BINS) {
+    s_sub[tx] = 0u;
+  }
   __syncthreads();
 
   uint32_t thr_count = th.count;
@@ -888,23 +1035,22 @@ __global__ __launch_bounds__(BS) void k_scatter(
   if (thr_count > REF_CAP) {
     // Every block of the row reads the same histogram, so all of them take
     // this branch.
-    for (uint32_t i = tx; i < SUB_BINS; i += BS) {
-      s_sub[i] = 0u;
-    }
-    __syncthreads();
-    scan_slice(in, sl, [&](float v, uint32_t) {
-      const uint32_t k = order_key16(v);
-      if ((k >> LOW_BITS) == thr) {
-        atomicAdd(&s_sub[(k >> SUB_SHIFT) & (SUB_BINS - 1u)], 1u);
-      }
-    });
-    __syncthreads();
-    if (tx < SUB_BINS && s_sub[tx] != 0u) {
-      atomicAdd((uint32_t*)&rc[RC_SUB + tx], s_sub[tx]);
-    }
+    scatter_crowded(
+        in,
+        sl,
+        thr,
+        SlotOf<PTMODE>{s_pt, pt, pt_base, page_bits, page_mask},
+        rc,
+        o,
+        cand_idx + (size_t)row * cap,
+        cand_val + (size_t)row * cap,
+        cap,
+        s_sub,
+        s_tot,
+        &s_wbase,
+        &s_cbase);
     if (g == 0u && tx == 0u) {
       rc[RC_THR] = (int32_t)(thr + 1u);
-      rc[RC_ABOVE] = (int32_t)(need_flat ? s_above : th.above);
     }
     return;
   }
@@ -930,11 +1076,12 @@ __global__ __launch_bounds__(BS) void k_scatter(
 }
 
 // K2b, one launch after k_scatter, whose boundary completes every row's
-// candidates: a scattered row is refined here, its small exact rank spread over
-// the row's blocks; a counted row is scanned on its finer threshold first and
-// refined by its last block to arrive.  Either way the last block of the row
-// out resets its counters; every block zeroes a share of its histogram.
-template <int PTMODE>
+// winners and candidates: the candidates are refined here, a small exact rank
+// spread over the row's blocks.  A split row's are first cut to the sub-bin
+// holding the boundary by its block 0, the only block that reads them, which
+// then maps the positions it emitted through the page table.  The
+// last block to read a row's counters resets them; every block zeroes a share
+// of its histogram.  Takes k_scatter's arguments, so one list launches both.
 __global__ __launch_bounds__(BS) void k_refine(
     const float* __restrict__ logits,
     const int32_t* __restrict__ row_ends,
@@ -952,27 +1099,13 @@ __global__ __launch_bounds__(BS) void k_refine(
     uint32_t cap,
     uint32_t G,
     uint32_t hcopies) {
-  // The staging buffers, then the refinement's keys and slots.  s_radix stays
-  // separate -- it is live at the same time as the keys.
-  __shared__ union {
-    struct {
-      int32_t wbuf[STAGE];
-      int32_t cidx[STAGE];
-      float cval[STAGE];
-    } stage;
-    struct {
-      uint32_t key[REF_CAP];
-      int32_t slot[REF_CAP];
-    } ref;
-  } s_pool;
+  __shared__ uint32_t s_key[REF_CAP];
+  __shared__ int32_t s_slot[REF_CAP];
   __shared__ uint32_t s_radix[RADIX];
   __shared__ uint32_t s_grp[NWAVE];
-  __shared__ uint32_t s_thr, s_above;
-  __shared__ uint32_t s_wcnt, s_ccnt;
-  __shared__ int32_t s_wbase, s_cbase;
-  __shared__ int32_t s_pt[PTMODE == 2 ? PT_WIN : 1];
-  __shared__ uint32_t s_emit;
-  __shared__ uint32_t s_last;
+  __shared__ uint32_t s_sub[SUB_BINS];
+  __shared__ uint32_t s_thr, s_above, s_emit, s_cnt;
+  __shared__ uint32_t s_win, s_cand, s_split;
 
   const uint32_t row = blockIdx.y;
   const uint32_t g = blockIdx.x;
@@ -983,9 +1116,8 @@ __global__ __launch_bounds__(BS) void k_refine(
   }
   int32_t* __restrict__ rc = cursor + (size_t)row * RC_STRIDE;
   int32_t* __restrict__ o = out + (size_t)row * TOPK;
-  int32_t* __restrict__ ci = cand_idx + (size_t)row * cap;
-  float* __restrict__ cv = cand_val + (size_t)row * cap;
-  const uint32_t split_flag = (uint32_t)rc[RC_THR];
+  const int32_t* __restrict__ ci = cand_idx + (size_t)row * cap;
+  const float* __restrict__ cv = cand_val + (size_t)row * cap;
 
   static_assert(GH_STRIDE % 4u == 0u, "vectorised reset needs 4 | stride");
   uint4* __restrict__ ghw4 = (uint4*)(ghist + (size_t)row * GH_STRIDE * hcopies);
@@ -993,30 +1125,42 @@ __global__ __launch_bounds__(BS) void k_refine(
     ghw4[i] = make_uint4(0u, 0u, 0u, 0u);
   }
 
-  if (split_flag == 0u) {
-    // The candidate prefetch is issued alongside the cursor reads rather than
-    // behind them.  In bounds (cap >= TOPK >= BS); entries at or past n are
-    // discarded.
-    const int32_t pre_slot = ci[tx];
-    const float pre_val = cv[tx];
-    if (tx == 0) {
-      s_above = (uint32_t)rc[RC_WIN];
-      s_last = (uint32_t)rc[RC_CAND];
-    }
-    __syncthreads();
-    const uint32_t above = s_above;
-    const uint32_t nraw = s_last;
-    if (tx == 0) {
-      // Departure: whoever reads the counters last resets them.
-      const uint32_t d = atomicAdd((uint32_t*)&rc[RC_DEP], 1u);
-      if (d + 1u == G) {
-        rc[RC_WIN] = 0;
-        rc[RC_CAND] = 0;
-        rc[RC_DEP] = 0;
+  // The candidate prefetch is issued alongside the cursor reads rather than
+  // behind them.  In bounds (cap >= TOPK >= BS); entries at or past n are
+  // discarded.
+  const int32_t pre_slot = ci[tx];
+  const float pre_val = cv[tx];
+  if (tx == 0) {
+    s_win = (uint32_t)rc[RC_WIN];
+    s_cand = (uint32_t)rc[RC_CAND];
+    s_split = (uint32_t)rc[RC_THR];
+  }
+  if (g == 0u && tx < SUB_BINS) {
+    s_sub[tx] = (uint32_t)rc[RC_SUB + tx];
+  }
+  __syncthreads();
+  const uint32_t above = s_win;
+  const uint32_t nraw = s_cand;
+  const bool split = s_split != 0u;
+  if (tx == 0) {
+    // Departure: whoever reads the counters last resets them.
+    const uint32_t d = atomicAdd((uint32_t*)&rc[RC_DEP], 1u);
+    if (d + 1u == G) {
+      rc[RC_WIN] = 0;
+      rc[RC_CAND] = 0;
+      rc[RC_DEP] = 0;
+      if (split) {
+        rc[RC_THR] = 0;
+        int4* const sub4 = reinterpret_cast<int4*>(rc + RC_SUB);
+        for (uint32_t i = 0; i < SUB_BINS / 4u; ++i) {
+          sub4[i] = make_int4(0, 0, 0, 0);
+        }
       }
     }
-    const uint32_t n = nraw > cap ? cap : nraw;
-    const uint32_t remain = above < TOPK ? TOPK - above : 0u;
+  }
+  const uint32_t n = nraw > cap ? cap : nraw;
+  const uint32_t remain = above < TOPK ? TOPK - above : 0u;
+  if (!split) {
     // Only the exact rank is spread over the row's blocks; the radix rounds
     // emit through one block's cursor.
     if (!(n <= RANK_CAP && remain != 0u && n > remain) && g != 0u) {
@@ -1032,8 +1176,8 @@ __global__ __launch_bounds__(BS) void k_refine(
         o,
         s_radix,
         s_grp,
-        s_pool.ref.key,
-        s_pool.ref.slot,
+        s_key,
+        s_slot,
         &s_thr,
         &s_above,
         &s_emit,
@@ -1043,101 +1187,120 @@ __global__ __launch_bounds__(BS) void k_refine(
         G);
     return;
   }
-
-  const Slice sl = slice_of(row_len, g, G);
-  const int32_t* __restrict__ pt = page_table + (int64_t)row * pt_stride;
-  const uint32_t pt_base = (PTMODE == 2) ? (sl.start >> page_bits) : 0u;
-  if constexpr (PTMODE == 2) {
-    stage_pt_window(s_pt, pt, sl, pt_base, page_bits);
+  if (g != 0u || remain == 0u) {
+    return;
   }
-  // The sub-bin holding the (TOPK - above)-th key of the bin from the top.
+  // The sub-bin holding the remain-th key of the bin from the top.
   const uint32_t lane = tx & (WAVE - 1u);
-  const uint32_t c = lane < SUB_BINS ? (uint32_t)rc[RC_SUB + lane] : 0u;
+  const uint32_t c = lane < SUB_BINS ? s_sub[lane] : 0u;
   const uint32_t s = wave_suffix_sum(c);
   uint32_t sn = __shfl_down(s, 1, WAVE);
   if (lane == WAVE - 1u) {
     sn = 0u;
   }
-  const uint32_t want = TOPK - (uint32_t)rc[RC_ABOVE];
-  const uint64_t b = __ballot(s >= want && sn < want);
+  const uint64_t b = __ballot(s >= remain && sn < remain);
   const uint32_t sub_thr = b ? (uint32_t)(__ffsll((unsigned long long)b) - 1) : 0u;
-  if (tx == 0) {
-    s_wcnt = 0;
-    s_ccnt = 0;
-  }
-  __syncthreads();
-
-  scatter_slice(
-      logits + (int64_t)row * lg_stride,
-      sl,
-      SUB_SHIFT,
-      ((split_flag - 1u) << SUB_BITS) | sub_thr,
-      SlotOf<PTMODE>{s_pt, pt, pt_base, page_bits, page_mask},
-      rc,
-      o,
-      ci,
-      cv,
-      cap,
-      s_pool.stage.wbuf,
-      s_pool.stage.cidx,
-      s_pool.stage.cval,
-      &s_wcnt,
-      &s_ccnt,
-      &s_wbase,
-      &s_cbase);
-
-  // Release, the cheap way: the candidate stores are already write-through to
-  // a coherent point, so waiting for them to retire is enough -- no
-  // __threadfence().
-  __builtin_amdgcn_s_waitcnt(/*vmcnt(0)*/ 0x0f70);
-  __syncthreads();
-  if (tx == 0) {
-    const uint32_t old = __hip_atomic_fetch_add((uint32_t*)&rc[RC_ARR], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    s_last = (old + 1u == G) ? 1u : 0u;
-  }
-  __syncthreads();
-  if (!s_last) {
-    return;
-  }
-
-  // ACQUIRE side of the handshake: the cursor reads below are agent-scope
-  // atomics, so no fence of our own.
-  const uint32_t above = (uint32_t)__hip_atomic_load(&rc[RC_WIN], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-  const uint32_t nraw = (uint32_t)__hip_atomic_load(&rc[RC_CAND], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-  const int32_t pre_slot = ld_idx(&ci[tx]);
-  const float pre_val = ld_val(&cv[tx]);
-  __syncthreads();  // every thread has read them before they are cleared
-  if (tx == 0) {
-    rc[RC_WIN] = 0;
-    rc[RC_CAND] = 0;
-    rc[RC_ARR] = 0;
-    // Every block of the row read these before it arrived.
-    rc[RC_THR] = 0;
-    rc[RC_ABOVE] = 0;
-    int4* const sub4 = reinterpret_cast<int4*>(rc + RC_SUB);
-    for (uint32_t i = 0; i < SUB_BINS / 4u; ++i) {
-      sub4[i] = make_int4(0, 0, 0, 0);
+  if (b == 0u || __shfl(c, (int)sub_thr, WAVE) > REF_CAP) {
+    // Still over REF_CAP keys: the whole bin streams from global.
+    refine_row<false>(
+        row,
+        above,
+        nraw,
+        cap,
+        cand_idx,
+        cand_val,
+        o,
+        s_radix,
+        s_grp,
+        s_key,
+        s_slot,
+        &s_thr,
+        &s_above,
+        &s_emit,
+        pre_slot,
+        pre_val,
+        0u,
+        1u);
+  } else {
+    if (tx == 0) {
+      s_emit = above;
+      s_cnt = 0u;
     }
+    __syncthreads();
+    // One block reads the whole bin, so each thread keeps CROWD_LOADS loads in
+    // flight and classifies their keys together.
+    const bool vec = ((reinterpret_cast<uintptr_t>(cv) | reinterpret_cast<uintptr_t>(ci)) & 15u) == 0u;
+    if (vec) {
+      const float4* __restrict__ cv4 = reinterpret_cast<const float4*>(cv);
+      const int4* __restrict__ ci4 = reinterpret_cast<const int4*>(ci);
+      const uint32_t n4 = n / 4u;
+      for (uint32_t base = 0; base < n4; base += CROWD_LOADS * BS) {
+        float4 v4[CROWD_LOADS];
+        int4 s4[CROWD_LOADS];
+        uint32_t live = 0u;
+#pragma unroll
+        for (uint32_t u = 0; u < CROWD_LOADS; ++u) {
+          const uint32_t i = base + u * BS + tx;
+          if (i < n4) {
+            v4[u] = cv4[i];
+            s4[u] = ci4[i];
+            live |= 15u << (4u * u);
+          }
+        }
+        float v[4u * CROWD_LOADS];
+        int32_t s[4u * CROWD_LOADS];
+#pragma unroll
+        for (uint32_t u = 0; u < CROWD_LOADS; ++u) {
+          v[4u * u] = v4[u].x;
+          v[4u * u + 1u] = v4[u].y;
+          v[4u * u + 2u] = v4[u].z;
+          v[4u * u + 3u] = v4[u].w;
+          s[4u * u] = s4[u].x;
+          s[4u * u + 1u] = s4[u].y;
+          s[4u * u + 2u] = s4[u].z;
+          s[4u * u + 3u] = s4[u].w;
+        }
+        cut_crowded(v, s, live, sub_thr, o, s_key, s_slot, &s_emit, &s_cnt);
+      }
+    }
+    for (uint32_t base = vec ? n & ~3u : 0u; base < n; base += CROWD_LOADS * BS) {
+      float v[CROWD_LOADS];
+      int32_t s[CROWD_LOADS];
+      uint32_t live = 0u;
+#pragma unroll
+      for (uint32_t u = 0; u < CROWD_LOADS; ++u) {
+        const uint32_t i = base + u * BS + tx;
+        if (i < n) {
+          v[u] = cv[i];
+          s[u] = ci[i];
+          live |= 1u << u;
+        }
+      }
+      cut_crowded(v, s, live, sub_thr, o, s_key, s_slot, &s_emit, &s_cnt);
+    }
+    __syncthreads();
+    refine_lds<false>(
+        s_cnt < REF_CAP ? s_cnt : REF_CAP,
+        s_emit,
+        ci,
+        cv,
+        o,
+        s_radix,
+        s_grp,
+        s_key,
+        s_slot,
+        &s_thr,
+        &s_above,
+        &s_emit,
+        0u,
+        1u);
   }
-  refine_row<false>(
-      row,
-      above,
-      nraw,
-      cap,
-      cand_idx,
-      cand_val,
-      o,
-      s_radix,
-      s_grp,
-      s_pool.ref.key,
-      s_pool.ref.slot,
-      &s_thr,
-      &s_above,
-      &s_emit,
-      pre_slot,
-      pre_val,
-      0u,
-      1u);
+  // The split row's candidates are row positions (see scatter_crowded).
+  __syncthreads();
+  const int32_t* __restrict__ pt = page_table + (int64_t)row * pt_stride;
+  for (uint32_t i = above + tx; i < TOPK; i += BS) {
+    o[i] = slot_of(pt, (uint32_t)o[i], page_bits, page_mask);
+  }
 }
 
 }  // namespace dsa_gfx950::topk
@@ -1292,11 +1455,10 @@ inline void launch_select(
   namespace impl = dsa_gfx950::topk;
   if (s.use_pt_window) {
     hipLaunchKernelGGL((impl::k_scatter<2>), SGL_DSA_SCATTER_ARGS);
-    hipLaunchKernelGGL((impl::k_refine<2>), SGL_DSA_SCATTER_ARGS);
   } else {
     hipLaunchKernelGGL((impl::k_scatter<0>), SGL_DSA_SCATTER_ARGS);
-    hipLaunchKernelGGL((impl::k_refine<0>), SGL_DSA_SCATTER_ARGS);
   }
+  hipLaunchKernelGGL(impl::k_refine, SGL_DSA_SCATTER_ARGS);
 }
 
 struct TopKTransformKernel {
