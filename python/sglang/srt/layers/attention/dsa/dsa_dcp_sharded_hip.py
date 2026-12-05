@@ -7,12 +7,16 @@ from typing import Optional
 import torch
 import triton
 
+from sglang.kernels.ops.attention.dsa.dcp_a2a_hip import WORLD_SIZE
 from sglang.kernels.ops.attention.dsa.dcp_topk_hip import (
     _candidates_to_slots_kernel,
     _gather_candidates_kernel,
     _pack_candidates_kernel,
     dcp_global_slots_hip,
     dcp_local_candidates_hip,
+    dcp_topk_gather_hip,
+    preload_dcp_topk_gather_hip,
+    supports_dcp_topk_gather_hip,
     supports_dcp_topk_hip,
 )
 from sglang.srt.runtime_context import get_parallel
@@ -53,6 +57,9 @@ class DcpTopKHip:
 
     def __init__(self, page_size: int):
         self.page_size = page_size
+        if get_parallel().attn_dcp_size == WORLD_SIZE:
+            # compiled here, before graph capture; whether a batch uses it is decided per call
+            preload_dcp_topk_gather_hip()
 
     def usable(self, rows: int) -> bool:
         return True
@@ -66,12 +73,28 @@ class DcpTopKHip:
         slots: torch.Tensor,
         out_len: torch.Tensor,
     ) -> torch.Tensor:
+        from sglang.srt.layers.attention.dsa.dcp_a2a_comm_hip import (
+            get_active_dcp_ll_comm,
+        )
         from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
             dcp_localize_compact,
         )
 
-        span = self.page_size * get_parallel().attn_dcp_size
+        parallel = get_parallel()
+        world = parallel.attn_dcp_size
+        span = self.page_size * world
         global_lens = global_lens.to(torch.int32)
+        rows, topk = slots.shape
+        comm = get_active_dcp_ll_comm(parallel.dcp_group)
+        if out_len.dtype == torch.int32 and supports_dcp_topk_gather_hip(
+            rows, topk, world, comm, logits.device
+        ):
+            scores, positions = dcp_local_candidates_hip(
+                logits, local_lens, world=world, rank=parallel.attn_dcp_rank
+            )
+            return dcp_topk_gather_hip(
+                scores, positions, global_lens, page_table, slots, out_len, span, comm
+            )
         dcp_global_topk(logits, local_lens, global_lens, page_table, slots, span)
         return dcp_localize_compact(slots, out_len)[0]
 
