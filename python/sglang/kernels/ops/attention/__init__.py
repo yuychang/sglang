@@ -311,6 +311,18 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.HIP}),
     )
 )
+# ROCm gfx950 FlyDSL sliding-window GQA verify attention for GQA DSPARK drafts.
+register_kernel(
+    KernelSpec(
+        op="attention.verify_gqa_draft_fwd_flydsl",
+        backend=KernelBackend.FLYDSL,
+        target=(
+            "sglang.kernels.ops.attention.dspark_draft_attn_flydsl:"
+            "verify_gqa_draft_fwd_flydsl"
+        ),
+        capabilities=frozenset({CapabilityRequirement.HIP}),
+    )
+)
 # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
 register_kernel(
     KernelSpec(
