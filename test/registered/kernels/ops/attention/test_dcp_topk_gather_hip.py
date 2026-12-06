@@ -6,6 +6,7 @@ import multiprocessing
 import socket
 import time
 import unittest
+from typing import Optional
 
 import torch
 import torch.distributed as dist
@@ -41,23 +42,30 @@ class _Group:
         pass
 
 
-def _batches(gen: torch.Generator) -> list[tuple[list[int], bool]]:
-    """(global row lengths, whether scores tie) per batch."""
+def _batches(gen: torch.Generator) -> list[tuple[list[int], str, Optional[bool]]]:
+    """(global row lengths, score kind, whether rows pull the full rows: None for either)."""
     topk, reg = 2048, 16 * 1024
     edges = [0, 1, 1000, topk, topk + 1, 8 * topk, 8 * topk + 1, 8 * reg, 8 * 17500]
     random_lens = torch.randint(0, 300_000, (48,), generator=gen).tolist()
+    long_lens = [8 * topk + 1, 8 * reg, 8 * 17500, 8 * 40000]
     return [
-        (edges, False),  # one block per row
-        (edges + [8 * 40000, 8 * 9 * reg], False),  # chunks + merge
-        (random_lens, True),  # threshold ties are cut in thread order
-        ([3000 + 37 * i for i in range(64)], False),  # every block the buffer holds
+        # interleaved positions spread the winners over the ranks: the cut-ahead keys decide
+        (edges, "distinct", False),  # one block per row
+        (edges + [8 * 40000, 8 * 9 * reg], "distinct", False),  # chunks + merge
+        (random_lens, "ties", True),  # threshold ties are cut in thread order
+        # one rank holds every winner, so its withheld keys reach the threshold
+        (long_lens, "skewed", True),
+        ([3000 + 37 * i for i in range(128)], "distinct", None),  # every block the buffer holds
     ]
 
 
-def _scores(n: int, ties: bool, gen: torch.Generator) -> torch.Tensor:
-    if ties:
+def _scores(n: int, kind: str, gen: torch.Generator) -> torch.Tensor:
+    if kind == "ties":
         return torch.randint(-40, 40, (n,), generator=gen).float() * 2**-3
-    return (torch.randperm(n, generator=gen).float() - n / 2) * 2**-8
+    s = (torch.randperm(n, generator=gen).float() - n / 2) * 2**-8
+    if kind == "skewed":
+        s[::WORLD_SIZE] += n
+    return s
 
 
 def _rank_logits(scores, lens, rank: int, device) -> torch.Tensor:
@@ -138,7 +146,7 @@ def _run(rank: int, port: int) -> None:
         assert comm is not None
         # every rank draws the same data
         gen = torch.Generator().manual_seed(7)
-        for lengths, ties in _batches(gen):
+        for lengths, kind, full_rows in _batches(gen):
             rows = len(lengths)
             assert supports_dcp_topk_gather_hip(rows, TOPK, WORLD_SIZE, comm, device)
             lens = torch.tensor(lengths, dtype=torch.int32)
@@ -151,7 +159,7 @@ def _run(rank: int, port: int) -> None:
             )
             cases = []
             for _ in range(2):
-                scores = [_scores(n, ties, gen) for n in lengths]
+                scores = [_scores(n, kind, gen) for n in lengths]
                 all_logits = [
                     _rank_logits(scores, lens, r, device) for r in range(WORLD_SIZE)
                 ]
@@ -160,11 +168,15 @@ def _run(rank: int, port: int) -> None:
             lens = lens.to(device)
 
             # consecutive launches alternate the two halves of the IPC buffer
+            pulled_before = int(comm.topk_state[2])
             for (logits, local), (want, want_len) in cases + cases[:1]:
                 out, out_len = _fused(logits, local, lens, table, rank, comm)
                 torch.cuda.synchronize()
                 assert torch.equal(out_len, want_len), f"rank {rank} rows {rows}"
                 assert torch.equal(out, want), f"rank {rank} rows {rows}"
+            pulled = int(comm.topk_state[2]) - pulled_before
+            if full_rows is not None:
+                assert (pulled > 0) == full_rows, f"rank {rank} {kind}: {pulled} full rows"
 
             (logits, local), _ = cases[0]
             static_logits = torch.zeros_like(logits)

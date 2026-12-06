@@ -131,8 +131,11 @@ def _run(rank: int, port: int, row_counts: list[int], context: int, queue) -> No
                 with torch.cuda.graph(graph):
                     body()
                 _time(graph, 20)
+                pulled_before = int(comm.topk_state[2])
                 times[name] = min(_time(graph, REPLAYS) for _ in range(3))
-            queue.put((rank, rows, times["unfused"], times["fused"]))
+                full_rows = int(comm.topk_state[2]) - pulled_before
+            launches = 3 * REPLAYS * LAYERS * rows
+            queue.put((rank, rows, times["unfused"], times["fused"], full_rows / launches))
             dist.barrier()
     finally:
         destroy_all_dcp_ll_comms_hip(group)
@@ -141,7 +144,7 @@ def _run(rank: int, port: int, row_counts: list[int], context: int, queue) -> No
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--rows", default="8,16,32,48,64")
+    parser.add_argument("--rows", default="6,12,18,30,42,64,84,96,128")
     parser.add_argument("--context", type=int, default=43520)
     args = parser.parse_args()
     row_counts = [int(r) for r in args.rows.split(",")]
@@ -161,13 +164,17 @@ def main() -> None:
     for process in processes:
         process.join(60)
     print(f"context {args.context}, us a launch (rank 0 / worst rank)")
-    print(f"{'rows':>5} {'global+localize':>18} {'gather (one launch)':>22}")
+    print(
+        f"{'rows':>5} {'global+localize':>18} {'gather (one launch)':>22}"
+        f" {'full-row pulls':>15}"
+    )
     for rows in row_counts:
         mine = [r for r in results if r[1] == rows]
         r0 = next(r for r in mine if r[0] == 0)
         print(
             f"{rows:>5} {r0[2]:>9.1f} /{max(r[2] for r in mine):>6.1f}"
             f" {r0[3]:>13.1f} /{max(r[3] for r in mine):>6.1f}"
+            f" {r0[4]:>14.1%}"
         )
 
 

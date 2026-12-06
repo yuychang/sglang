@@ -1,10 +1,19 @@
 // DCP8 sparse-attention top-2048 on AMD: exchange, global select and local compaction in one launch.
 //
 // After dcp_topk_hip.cuh's local step, one 1024-thread block per query row publishes the rank's
-// 2048 candidate scores in IPC memory, crosses one barrier with the 7 peers, pulls their scores
-// over XGMI, selects the global top-2048 as dcp_global_slots_kernel does, and writes the rank's own
-// winners as local KV slots compacted to the front (-1 after) with their count. It replaces the
-// all-gather, dcp_global_slots_kernel and the localize-compact launch.
+// 2048 candidate scores in IPC memory, crosses one barrier with the 7 peers, selects the global
+// top-2048 as dcp_global_slots_kernel does, and writes the rank's own winners as local KV slots
+// compacted to the front (-1 after) with their count. It replaces the all-gather,
+// dcp_global_slots_kernel and the localize-compact launch.
+//
+// Cut-ahead: next to the full row, a rank publishes the keys of its candidates above a cut edge
+// (at least kCutTarget, at most kCutCap of them) and a header {count, edge, min key}. Peers pull
+// only those, and select over them with the full set's min and count. The result is the full
+// set's whenever every withheld key lies below the lower edge of the first radix pass's chosen
+// bin and the threshold ties are taken whole; the ranks then agree on that check (they see the
+// same headers and, when it holds, the same chosen bin). Otherwise the row pulls the full rows.
+// DCP interleaves positions over the ranks, so the ranks' candidate scores are alike and a rank
+// wins about 2048 / 8 of them: the cut-ahead path is the common one.
 //
 // The barrier is rank-wide, not per block: block 0 releases the rank's flag once every block has
 // published, and every block waits on the peers' flags. Flags and IPC memory are those of
@@ -33,12 +42,27 @@ namespace dcp_topk_gather_hip_detail {
 using namespace dcp_topk_hip_detail;
 
 inline constexpr int kWorld = 8;
-inline constexpr int kMaxRows = 64;
-inline constexpr int64_t kHalfScores = int64_t{kMaxRows} * kTopK;
+inline constexpr int kMaxRows = 128;
+inline constexpr int kPerRank = kTopK / kThreads;
+// Measured margin, not a bound: a rank wins about 256 of its candidates, so a cut at 384 or more
+// keys leaves the withheld ones well below the threshold bin.
+inline constexpr int kCutTarget = 384;
+inline constexpr int kCutCap = 512;
+inline constexpr int kHeaderWords = 4;
+// dcp_a2a_hip.py's _TOPK_ROW_WORDS: [kTopK fp32 scores][kCutCap uint32 keys][header] per row
+inline constexpr int kRowWords = kTopK + kCutCap + kHeaderWords;
+inline constexpr int64_t kHalfWords = int64_t{kMaxRows} * kRowWords;
 // dcp_a2a_hip.cuh's flags are the first 64 blocks x 8 ranks words of the tail
 inline constexpr int kFlagBase = 64 * kWorld;
 // 100 MHz gfx950 wall clock: a peer that never arrives traps after 60 s instead of hanging
 inline constexpr uint64_t kWaitTimeoutTicks = 6000000000ULL;
+
+static_assert(kCutCap <= kThreads, "a thread pulls at most one cut key of each peer");
+
+// header words
+inline constexpr int kHdrCount = 0;  // keys published ahead of the cut; > kCutCap: none
+inline constexpr int kHdrEdge = 1;   // every withheld key is below it; 0 when none is withheld
+inline constexpr int kHdrMin = 2;    // the rank's smallest candidate key (0xFFFFFFFF if none)
 
 struct Params {
   const float* __restrict__ scores;       // [rows, kTopK] this rank's local candidates
@@ -48,9 +72,10 @@ struct Params {
   int64_t page_table_stride;
   int32_t* __restrict__ out;      // [rows, kTopK]
   int32_t* __restrict__ out_len;  // [rows]
-  float* data[kWorld];            // cached IPC: [2 halves][kMaxRows][kTopK]
+  uint32_t* data[kWorld];         // cached IPC: [2 halves][kMaxRows][kRowWords]
   uint32_t* flags[kWorld];        // uncached IPC: [kWorld] words per rank
-  int32_t* __restrict__ state;    // rank-local {epoch, rows published in this launch}
+  // rank-local {epoch, rows published in this launch, rows that pulled full rows (cumulative)}
+  int32_t* __restrict__ state;
   int32_t rows;
   int32_t rank;
   int32_t span;
@@ -61,10 +86,16 @@ SGL_DEVICE uint32_t next_flag(int32_t epoch) {
   return f == 0u ? 2u : f;
 }
 
+// Valid candidates rank r holds for a row of len positions (r, r + world, ...).
+SGL_DEVICE int rank_count(int len, int r) {
+  return min((len + kWorld - 1 - r) / kWorld, kTopK);
+}
+
 // Exclusive scans of three counts in thread order, 16 bits each (a block holds at most 32768
-// keys); *tb is the second count's total.
+// keys), with the first two counts' totals.
 SGL_DEVICE void block_exclusive_scan3(
-    uint32_t a, uint32_t b, uint32_t c, Smem& sm, uint32_t* oa, uint32_t* ob, uint32_t* oc, uint32_t* tb) {
+    uint32_t a, uint32_t b, uint32_t c, Smem& sm, uint32_t* oa, uint32_t* ob, uint32_t* oc, uint32_t* ta,
+    uint32_t* tb) {
   const int lane = threadIdx.x & 63;
   const int wave = threadIdx.x >> 6;
   const uint64_t v = a | (static_cast<uint64_t>(b) << 16) | (static_cast<uint64_t>(c) << 32);
@@ -90,24 +121,92 @@ SGL_DEVICE void block_exclusive_scan3(
   *oa = static_cast<uint32_t>(ex) & 0xFFFFu;
   *ob = static_cast<uint32_t>(ex >> 16) & 0xFFFFu;
   *oc = static_cast<uint32_t>(ex >> 32) & 0xFFFFu;
+  *ta = static_cast<uint32_t>(total) & 0xFFFFu;
   *tb = static_cast<uint32_t>(total >> 16) & 0xFFFFu;
 }
 
-__global__ __launch_bounds__(kThreads) void dcp_topk_gather_kernel(const Params p) {
-  using Keys = CandidateKeys<kWorld>;
-  constexpr int kPerRank = kTopK / kThreads;
-  static_assert(Keys::kPer == kWorld * kPerRank, "a thread holds kPerRank scores of every rank");
-  __shared__ Smem sm;
-  const int tid = threadIdx.x;
-  const int row = blockIdx.x;
-  const uint32_t flag = next_flag(p.state[0]);
-  const int64_t off = static_cast<int64_t>(flag & 1u) * kHalfScores + static_cast<int64_t>(row) * kTopK;
-  const float* own = p.scores + static_cast<int64_t>(row) * kTopK;
+// This rank's candidates of the row: thread t holds e = t and e = t + kThreads.
+struct OwnKeys {
+  uint32_t key[kPerRank];
+  uint32_t valid;
 
-  float* pub = p.data[p.rank] + off;
+  template <class F>
+  SGL_DEVICE void for_each(F&& f) {
+#pragma unroll
+    for (int j = 0; j < kPerRank; ++j) {
+      if ((valid >> j) & 1u) f(key[j], j);
+    }
+  }
+};
+
+// Own candidates in slots 0..kPerRank-1 (as OwnKeys), then one cut key of each peer r in slot
+// kPerRank + r (never the own rank's).
+struct CutKeys {
+  static constexpr int kPer = kPerRank + kWorld;
+  uint32_t key[kPer];
+  uint32_t valid;
+
+  template <class F>
+  SGL_DEVICE void for_each(F&& f) {
+#pragma unroll
+    for (int j = 0; j < kPer; ++j) {
+      if ((valid >> j) & 1u) f(key[j], j);
+    }
+  }
+};
+
+// Publishes the row's full scores, its keys ahead of the cut and the header in this rank's half.
+SGL_DEVICE void publish_row(const Params& p, const OwnKeys& own_keys, int n_own, const float* own, uint32_t* pub,
+                            Smem& sm) {
+  const int tid = threadIdx.x;
 #pragma unroll
   for (int i = 0; i < kPerRank; ++i)
-    pub[i * kThreads + tid] = own[i * kThreads + tid];
+    pub[i * kThreads + tid] = __float_as_uint(own[i * kThreads + tid]);
+
+  OwnKeys keys = own_keys;
+  const KeyRange r = reduce_key_range(keys, sm);
+  uint32_t count = static_cast<uint32_t>(n_own);
+  uint32_t edge = 0;
+  const uint32_t range = r.hi - r.lo;
+  if (n_own > kCutTarget && range != 0) {
+    // one radix pass of the own keys: the highest bins holding at least kCutTarget of them
+    const int shift = 32 - __clz(range);
+    const int width = min(kDigitBits, shift);
+    const int s = shift - width;
+    const uint32_t mask = (1u << width) - 1u;
+    keys.for_each([&](uint32_t k, int) { atomicAdd(&sm.hist[0][((k - r.lo) >> s) & mask], 1u); });
+    lds_barrier();
+    pick_digit(sm.hist[0], sm, static_cast<int>(mask) + 1, kCutTarget);
+    lds_barrier();
+    const uint32_t digit = sm.pick[0];
+    count = sm.pick[1] + sm.pick[2];
+    edge = digit == 0 ? 0u : r.lo + (digit << s);
+  } else if (n_own > kCutTarget) {
+    count = kCutCap + 1;  // all keys equal: no cut separates them
+  }
+  if (count == static_cast<uint32_t>(n_own)) edge = 0;
+
+  if (count <= kCutCap) {
+    uint32_t ahead = 0;
+    keys.for_each([&](uint32_t k, int) { ahead += k >= edge; });
+    uint32_t at;
+    block_inclusive_scan(ahead, sm, &at);
+    uint32_t* cut = pub + kTopK;
+    keys.for_each([&](uint32_t k, int) {
+      if (k >= edge) cut[at++] = k;
+    });
+  }
+  if (tid == 0) {
+    uint32_t* hdr = pub + kTopK + kCutCap;
+    hdr[kHdrCount] = count;
+    hdr[kHdrEdge] = edge;
+    hdr[kHdrMin] = r.lo;
+  }
+}
+
+// Publish, then cross the rank-wide barrier with the peers.
+SGL_DEVICE void exchange_barrier(const Params& p, int row, uint32_t flag) {
+  const int tid = threadIdx.x;
   // every wave's stores are out before the block counts as published
   __syncthreads();
   if (tid == 0) {
@@ -133,60 +232,40 @@ __global__ __launch_bounds__(kThreads) void dcp_topk_gather_kernel(const Params 
     }
   }
   __syncthreads();
+}
 
-  // all pulls are issued before any is used, so the 7 links overlap in one round trip
-  const int len = p.global_lens[row];
-  float raw[Keys::kPer];
-#pragma unroll
-  for (int j = 0; j < Keys::kPer; ++j) {
-    const int r = j / kPerRank;
-    const int e = (j % kPerRank) * kThreads + tid;
-    raw[j] = r == p.rank ? own[e] : p.data[r][off + e];
-  }
-  Keys keys;
-  keys.valid = 0;
-#pragma unroll
-  for (int j = 0; j < Keys::kPer; ++j) {
-    const int r = j / kPerRank;
-    const int e = (j % kPerRank) * kThreads + tid;
-    // a rank holds positions r, r + world, ...; entries past its count are undefined
-    const int n = min((len + kWorld - 1 - r) / kWorld, kTopK);
-    keys.key[j] = 0;
-    if (e < n) {
-      keys.key[j] = ordered_key(raw[j]);
-      keys.valid |= 1u << j;
-    }
-  }
-  uint32_t nvalid;
-  const Threshold t = select_threshold(keys, nvalid, sm);
-
-  // dcp_global_slots_kernel's winners in its order (keys above the threshold, then the first
-  // `remaining` at it, both in thread order), of which only this rank's are written, densely
+// Writes the own winners of threshold t: keys above it in thread order, then those at it, of
+// which the first t.remaining over every rank's keys in thread order are taken. Returns false,
+// writing nothing, when `whole_ties` is set and the keys at the threshold are not all taken.
+template <class Keys, class Mine, class OwnE>
+SGL_DEVICE bool emit_own(
+    const Params& p, int row, Keys& keys, const Threshold& t, Smem& sm, bool whole_ties, Mine mine, OwnE own_e) {
+  const int tid = threadIdx.x;
   uint32_t equal = 0, own_greater = 0, own_equal = 0;
   keys.for_each([&](uint32_t k, int j) {
     const uint32_t m = high_bits(k - t.kmin, t.shift);
-    const bool mine = j / kPerRank == p.rank;
     equal += m == t.prefix;
-    own_greater += mine && m > t.prefix;
-    own_equal += mine && m == t.prefix;
+    own_greater += mine(j) && m > t.prefix;
+    own_equal += mine(j) && m == t.prefix;
   });
-  uint32_t oe, og, oo, total_own_greater;
-  block_exclusive_scan3(equal, own_greater, own_equal, sm, &oe, &og, &oo, &total_own_greater);
+  uint32_t oe, og, oo, total_equal, total_own_greater;
+  block_exclusive_scan3(equal, own_greater, own_equal, sm, &oe, &og, &oo, &total_equal, &total_own_greater);
+  if (whole_ties && total_equal != t.remaining) return false;
+
   const int32_t* pt = p.page_table + static_cast<int64_t>(row) * p.page_table_stride;
   const int32_t* pos = p.positions + static_cast<int64_t>(row) * kTopK;
   int32_t* o = p.out + static_cast<int64_t>(row) * kTopK;
   const auto local_slot = [&](int j) {
-    const int g = pos[(j % kPerRank) * kThreads + tid];
+    const int g = pos[own_e(j)];
     return (pt[g / p.span] * p.span + g % p.span) / kWorld;
   };
   uint32_t taken = 0;
   keys.for_each([&](uint32_t k, int j) {
     const uint32_t m = high_bits(k - t.kmin, t.shift);
-    const bool mine = j / kPerRank == p.rank;
     if (m > t.prefix) {
-      if (mine) o[og++] = local_slot(j);
+      if (mine(j)) o[og++] = local_slot(j);
     } else if (m == t.prefix) {
-      if (mine) {
+      if (mine(j)) {
         if (oe < t.remaining) {
           o[total_own_greater + oo] = local_slot(j);
           ++taken;
@@ -205,11 +284,136 @@ __global__ __launch_bounds__(kThreads) void dcp_topk_gather_kernel(const Params 
     count += static_cast<int>(sm.wave_min[w]);
   for (int e = count + tid; e < kTopK; e += kThreads)
     o[e] = -1;
-  if (tid == 0) {
-    p.out_len[row] = count;
-    // every block has read the epoch: block 0 released only after all of them published
-    if (row == 0) p.state[0] = static_cast<int32_t>(flag);
+  if (tid == 0) p.out_len[row] = count;
+  return true;
+}
+
+// Global selection over the peers' keys ahead of their cuts. False when the row must pull the
+// full rows; every rank of the group returns the same.
+SGL_DEVICE bool select_cut(const Params& p, int row, int64_t off, int len, const OwnKeys& own_keys, Smem& sm) {
+  __shared__ uint32_t hdr[kWorld][kHeaderWords];
+  const int tid = threadIdx.x;
+  CutKeys keys;
+  keys.valid = own_keys.valid;
+#pragma unroll
+  for (int j = 0; j < kPerRank; ++j)
+    keys.key[j] = own_keys.key[j];
+  // issued with the header loads, before any count is known: one round trip
+#pragma unroll
+  for (int r = 0; r < kWorld; ++r) {
+    keys.key[kPerRank + r] = 0;
+    if (r != p.rank && tid < kCutCap) keys.key[kPerRank + r] = p.data[r][off + kTopK + tid];
   }
+  if (tid < kWorld * kHeaderWords) {
+    const int r = tid / kHeaderWords;
+    hdr[r][tid % kHeaderWords] = p.data[r][off + kTopK + kCutCap + tid % kHeaderWords];
+  }
+  __syncthreads();
+
+  KeyRange full{0xFFFFFFFFu, 0, 0};
+  uint32_t published = 0;
+  bool cut_ok = true;
+#pragma unroll
+  for (int r = 0; r < kWorld; ++r) {
+    const int n = rank_count(len, r);
+    const uint32_t count = hdr[r][kHdrCount];
+    full.cnt += n;
+    if (n > 0) full.lo = min(full.lo, hdr[r][kHdrMin]);
+    cut_ok &= count <= kCutCap;
+    published += min(count, static_cast<uint32_t>(n));
+    if (r != p.rank && tid < min(count, static_cast<uint32_t>(kCutCap))) keys.valid |= 1u << (kPerRank + r);
+  }
+  if (!cut_ok || published < min(full.cnt, static_cast<uint32_t>(kTopK))) return false;
+
+  full.hi = reduce_key_range(keys, sm).hi;
+  uint32_t first_edge;
+  const Threshold t = descend_threshold(keys, full, sm, &first_edge);
+#pragma unroll
+  for (int r = 0; r < kWorld; ++r) {
+    const uint32_t edge = hdr[r][kHdrEdge];
+    if (edge != 0 && edge > first_edge) return false;
+  }
+  return emit_own(
+      p,
+      row,
+      keys,
+      t,
+      sm,
+      /*whole_ties=*/true,
+      [](int j) { return j < kPerRank; },
+      [&](int j) { return j * kThreads + tid; });
+}
+
+// Global selection over every rank's full row, in dcp_global_slots_kernel's key layout.
+SGL_DEVICE void select_full(const Params& p, int row, int64_t off, int len, const float* own, Smem& sm) {
+  using Keys = CandidateKeys<kWorld>;
+  static_assert(Keys::kPer == kWorld * kPerRank, "a thread holds kPerRank scores of every rank");
+  const int tid = threadIdx.x;
+  // all pulls are issued before any is used, so the 7 links overlap in one round trip
+  uint32_t raw[Keys::kPer];
+#pragma unroll
+  for (int j = 0; j < Keys::kPer; ++j) {
+    const int r = j / kPerRank;
+    const int e = (j % kPerRank) * kThreads + tid;
+    raw[j] = r == p.rank ? __float_as_uint(own[e]) : p.data[r][off + e];
+  }
+  Keys keys;
+  keys.valid = 0;
+#pragma unroll
+  for (int j = 0; j < Keys::kPer; ++j) {
+    const int r = j / kPerRank;
+    const int e = (j % kPerRank) * kThreads + tid;
+    keys.key[j] = 0;
+    // entries past a rank's count are undefined
+    if (e < rank_count(len, r)) {
+      keys.key[j] = ordered_key(__uint_as_float(raw[j]));
+      keys.valid |= 1u << j;
+    }
+  }
+  uint32_t nvalid;
+  const Threshold t = select_threshold(keys, nvalid, sm);
+  emit_own(
+      p,
+      row,
+      keys,
+      t,
+      sm,
+      /*whole_ties=*/false,
+      [&](int j) { return j / kPerRank == p.rank; },
+      [&](int j) { return (j % kPerRank) * kThreads + tid; });
+}
+
+__global__ __launch_bounds__(kThreads) void dcp_topk_gather_kernel(const Params p) {
+  __shared__ Smem sm;
+  const int tid = threadIdx.x;
+  const int row = blockIdx.x;
+  const uint32_t flag = next_flag(p.state[0]);
+  const int64_t off = static_cast<int64_t>(flag & 1u) * kHalfWords + static_cast<int64_t>(row) * kRowWords;
+  const float* own = p.scores + static_cast<int64_t>(row) * kTopK;
+  const int len = p.global_lens[row];
+  const int n_own = rank_count(len, p.rank);
+
+  OwnKeys own_keys;
+  own_keys.valid = 0;
+#pragma unroll
+  for (int i = 0; i < kPerRank; ++i) {
+    const int e = i * kThreads + tid;
+    own_keys.key[i] = 0;
+    if (e < n_own) {
+      own_keys.key[i] = ordered_key(own[e]);
+      own_keys.valid |= 1u << i;
+    }
+  }
+  publish_row(p, own_keys, n_own, own, p.data[p.rank] + off, sm);
+  exchange_barrier(p, row, flag);
+
+  if (!select_cut(p, row, off, len, own_keys, sm)) {
+    if (tid == 0) atomicAdd(&p.state[2], 1);
+    lds_barrier();
+    select_full(p, row, off, len, own, sm);
+  }
+  // every block has read the epoch: block 0 released only after all of them published
+  if (tid == 0 && row == 0) p.state[0] = static_cast<int32_t>(flag);
 }
 
 }  // namespace dcp_topk_gather_hip_detail
@@ -242,8 +446,8 @@ struct DcpTopkGatherHip {
     RuntimeCheck(out.size(1) == kTopK && out.is_contiguous(), "out must be a dense [rows, 2048]");
     RuntimeCheck(out_len.size(0) == rows && out_len.is_contiguous(), "one count per row");
     RuntimeCheck(data_ptrs.size(0) == kWorld, "one IPC pointer per rank");
-    RuntimeCheck(state.size(0) == 2, "state must be {epoch, published}");
-    RuntimeCheck(data_offset >= 0 && data_offset % 4 == 0, "data_offset must be a float offset");
+    RuntimeCheck(state.size(0) == 3, "state must be {epoch, published, full-row pulls}");
+    RuntimeCheck(data_offset >= 0 && data_offset % 4 == 0, "data_offset must be a word offset");
 
     const DLDevice dev = out.device();
     int cu_count = 0;
@@ -272,7 +476,7 @@ struct DcpTopkGatherHip {
         .span = static_cast<int32_t>(span),
     };
     for (int i = 0; i < kWorld; ++i) {
-      params.data[i] = reinterpret_cast<float*>(reinterpret_cast<char*>(dptrs[i]) + data_offset);
+      params.data[i] = reinterpret_cast<uint32_t*>(reinterpret_cast<char*>(dptrs[i]) + data_offset);
       params.flags[i] =
           reinterpret_cast<uint32_t*>(reinterpret_cast<char*>(communicator->sg_.signals[i]) + sizeof(aiter::Signal));
     }
