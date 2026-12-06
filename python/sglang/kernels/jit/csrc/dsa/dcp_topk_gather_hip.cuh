@@ -9,9 +9,10 @@
 // Cut-ahead: next to the full row, a rank publishes the keys of its candidates above a cut edge
 // (at least kCutTarget, at most kCutCap of them) and a header {count, edge, min key}. Peers pull
 // only those, and select over them with the full set's min and count. The result is the full
-// set's whenever every withheld key lies below the lower edge of the first radix pass's chosen
-// bin and the threshold ties are taken whole; the ranks then agree on that check (they see the
-// same headers and, when it holds, the same chosen bin). Otherwise the row pulls the full rows.
+// set's whenever every withheld key lies below the threshold's floor (it then changes no choice
+// of the radix descent) and the threshold ties are taken whole; the ranks then agree on that
+// check (they see the same headers and, when it holds, the same threshold). Otherwise the row
+// pulls the full rows.
 // DCP interleaves positions over the ranks, so the ranks' candidate scores are alike and a rank
 // wins about 2048 / 8 of them: the cut-ahead path is the common one.
 //
@@ -169,18 +170,32 @@ SGL_DEVICE void publish_row(const Params& p, const OwnKeys& own_keys, int n_own,
   uint32_t edge = 0;
   const uint32_t range = r.hi - r.lo;
   if (n_own > kCutTarget && range != 0) {
-    // one radix pass of the own keys: the highest bins holding at least kCutTarget of them
-    const int shift = 32 - __clz(range);
-    const int width = min(kDigitBits, shift);
-    const int s = shift - width;
-    const uint32_t mask = (1u << width) - 1u;
-    keys.for_each([&](uint32_t k, int) { atomicAdd(&sm.hist[0][((k - r.lo) >> s) & mask], 1u); });
-    lds_barrier();
-    pick_digit(sm.hist[0], sm, static_cast<int>(mask) + 1, kCutTarget);
-    lds_barrier();
-    const uint32_t digit = sm.pick[0];
-    count = sm.pick[1] + sm.pick[2];
-    edge = digit == 0 ? 0u : r.lo + (digit << s);
+    // radix passes over the own keys until the highest bins holding at least kCutTarget of them
+    // hold at most kCutCap: a coarse bin at the cut can hold more than kCutCap - kCutTarget
+    int shift = 32 - __clz(range);
+    uint32_t prefix = 0, need = kCutTarget, kept = 0;
+    for (int pass = 0; shift > 0; ++pass) {
+      const int width = min(kDigitBits, shift);
+      const int s = shift - width;
+      const uint32_t mask = (1u << width) - 1u;
+      uint32_t* hist = sm.hist[pass & 1];
+      for (int b = tid; b < kBins; b += kThreads)
+        sm.hist[(pass + 1) & 1][b] = 0;
+      keys.for_each([&](uint32_t k, int) {
+        const uint32_t u = k - r.lo;
+        if (high_bits(u, shift) == prefix) atomicAdd(&hist[(u >> s) & mask], 1u);
+      });
+      lds_barrier();
+      pick_digit(hist, sm, static_cast<int>(mask) + 1, need);
+      lds_barrier();
+      prefix = (prefix << width) | sm.pick[0];
+      shift = s;
+      count = kept + sm.pick[1] + sm.pick[2];
+      if (count <= kCutCap) break;
+      kept += sm.pick[1];
+      need -= sm.pick[1];
+    }
+    edge = r.lo + (prefix << shift);
   } else if (n_own > kCutTarget) {
     count = kCutCap + 1;  // all keys equal: no cut separates them
   }
@@ -326,12 +341,12 @@ SGL_DEVICE bool select_cut(const Params& p, int row, int64_t off, int len, const
   if (!cut_ok || published < min(full.cnt, static_cast<uint32_t>(kTopK))) return false;
 
   full.hi = reduce_key_range(keys, sm).hi;
-  uint32_t first_edge;
-  const Threshold t = descend_threshold(keys, full, sm, &first_edge);
+  const Threshold t = descend_threshold(keys, full, sm);
+  const uint32_t t_floor = threshold_floor(t);
 #pragma unroll
   for (int r = 0; r < kWorld; ++r) {
     const uint32_t edge = hdr[r][kHdrEdge];
-    if (edge != 0 && edge > first_edge) return false;
+    if (edge != 0 && edge > t_floor) return false;
   }
   return emit_own(
       p,

@@ -210,13 +210,12 @@ SGL_DEVICE KeyRange reduce_key_range(Keys& keys, Smem& sm) {
 
 // The radix descent of select_threshold over a key range that may cover more keys than
 // `keys` enumerates (r.lo below every key, r.cnt the full count): the result is that of the
-// full set whenever the omitted keys fall below the first pass's chosen bin, whose lower edge
-// is written to *first_edge (r.lo when no pass runs). hist[0] must be zero behind a barrier.
+// full set whenever the omitted keys fall below threshold_floor of it. hist[0] must be zero
+// behind a barrier.
 template <class Keys>
-SGL_DEVICE Threshold descend_threshold(Keys& keys, const KeyRange& r, Smem& sm, uint32_t* first_edge) {
+SGL_DEVICE Threshold descend_threshold(Keys& keys, const KeyRange& r, Smem& sm) {
   const int tid = threadIdx.x;
   Threshold t{r.lo, 32, 0u, min(r.cnt, static_cast<uint32_t>(kTopK))};
-  *first_edge = r.lo;
   if (r.cnt <= static_cast<uint32_t>(kTopK)) return t;
 
   const uint32_t range = r.hi - r.lo;
@@ -242,11 +241,16 @@ SGL_DEVICE Threshold descend_threshold(Keys& keys, const KeyRange& r, Smem& sm, 
     t.prefix = (t.prefix << width) | digit;
     t.remaining -= above;
     t.shift = s;
-    if (pass == 0) *first_edge = t.kmin + (t.prefix << s);
     // the threshold bin holds exactly the keys still needed: take it whole
     if (in_digit == t.remaining || s == 0) break;
   }
   return t;
+}
+
+// The smallest key at threshold t: keys below it are neither above nor at it, and no pass of
+// the descent counted them in a bin it chose.
+SGL_DEVICE uint32_t threshold_floor(const Threshold& t) {
+  return t.shift >= 32 ? t.kmin : t.kmin + (t.prefix << t.shift);
 }
 
 // Top-kTopK set of the valid keys `keys.for_each` enumerates: keys whose high_bits(key - kmin,
@@ -256,8 +260,7 @@ template <class Keys>
 SGL_DEVICE Threshold select_threshold(Keys& keys, uint32_t& nvalid, Smem& sm) {
   const KeyRange r = reduce_key_range(keys, sm);
   nvalid = r.cnt;
-  uint32_t first_edge;
-  return descend_threshold(keys, r, sm, &first_edge);
+  return descend_threshold(keys, r, sm);
 }
 
 // Writes slot e < min(nvalid, kTopK) of the selected set through emit(e, key, id) and pads the rest
