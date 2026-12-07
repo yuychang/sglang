@@ -94,7 +94,14 @@ SGL_DEVICE int rank_count(int len, int r) {
 // Exclusive scans of three counts in thread order, 16 bits each (a block holds at most 32768
 // keys), with the first two counts' totals.
 SGL_DEVICE void block_exclusive_scan3(
-    uint32_t a, uint32_t b, uint32_t c, Smem& sm, uint32_t* oa, uint32_t* ob, uint32_t* oc, uint32_t* ta,
+    uint32_t a,
+    uint32_t b,
+    uint32_t c,
+    Smem& sm,
+    uint32_t* oa,
+    uint32_t* ob,
+    uint32_t* oc,
+    uint32_t* ta,
     uint32_t* tb) {
   const int lane = threadIdx.x & 63;
   const int wave = threadIdx.x >> 6;
@@ -155,8 +162,8 @@ struct CutKeys {
 };
 
 // Publishes the row's full scores, its keys ahead of the cut and the header in this rank's half.
-SGL_DEVICE void publish_row(const Params& p, const OwnKeys& own_keys, int n_own, const float* own, uint32_t* pub,
-                            Smem& sm) {
+SGL_DEVICE void
+publish_row(const Params& p, const OwnKeys& own_keys, int n_own, const float* own, uint32_t* pub, Smem& sm) {
   const int tid = threadIdx.x;
 #pragma unroll
   for (int i = 0; i < kPerRank; ++i)
@@ -239,8 +246,8 @@ SGL_DEVICE void exchange_barrier(const Params& p, int row, uint32_t flag) {
 // which the first t.remaining over every rank's keys in thread order are taken. Returns false,
 // writing nothing, when `whole_ties` is set and the keys at the threshold are not all taken.
 template <class Keys, class Mine, class OwnE>
-SGL_DEVICE bool emit_own(
-    const Params& p, int row, Keys& keys, const Threshold& t, Smem& sm, bool whole_ties, Mine mine, OwnE own_e) {
+SGL_DEVICE bool
+emit_own(const Params& p, int row, Keys& keys, const Threshold& t, Smem& sm, bool whole_ties, Mine mine, OwnE own_e) {
   const int tid = threadIdx.x;
   uint32_t equal = 0, own_greater = 0, own_equal = 0;
   keys.for_each([&](uint32_t k, int j) {
@@ -335,7 +342,8 @@ SGL_DEVICE bool select_cut(const Params& p, int row, int64_t off, int len, const
   }
   if (!cut_ok || published < min(full.cnt, static_cast<uint32_t>(kTopK))) return false;
 
-  for (int b = tid; b < kBins; b += kThreads) sm.hist[0][b] = 0;
+  for (int b = tid; b < kBins; b += kThreads)
+    sm.hist[0][b] = 0;
   lds_barrier();
   const Threshold t = descend_threshold(keys, full, sm);
   const uint32_t t_floor = threshold_floor(t);

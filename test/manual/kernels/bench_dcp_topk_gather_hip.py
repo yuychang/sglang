@@ -159,7 +159,8 @@ def _run(
                 else:
                     matches = [None] * WORLD_SIZE
                     dist.all_gather_object(
-                        matches, all(torch.equal(x, y) for x, y in zip(expected, result))
+                        matches,
+                        all(torch.equal(x, y) for x, y in zip(expected, result)),
                     )
                     assert all(matches), (name, rows, matches)
                 pulled_before = int(comm.topk_state[-1])

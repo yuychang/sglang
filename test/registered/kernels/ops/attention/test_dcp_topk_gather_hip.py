@@ -55,7 +55,11 @@ def _batches(gen: torch.Generator) -> list[tuple[list[int], str, Optional[bool]]
         (random_lens, "ties", True),  # threshold ties are cut in thread order
         # one rank holds every winner, so its withheld keys reach the threshold
         (long_lens, "skewed", True),
-        ([3000 + 37 * i for i in range(128)], "distinct", None),  # every block the buffer holds
+        (
+            [3000 + 37 * i for i in range(128)],
+            "distinct",
+            None,
+        ),  # every block the buffer holds
     ]
 
 
@@ -146,7 +150,9 @@ def _run(rank: int, port: int) -> None:
         comm = init_dcp_ll_comm_hip(group, device)
         assert comm is not None
         for rows in (0, comm.topk_max_rows + 1):
-            assert not supports_dcp_topk_gather_hip(rows, TOPK, WORLD_SIZE, comm, device)
+            assert not supports_dcp_topk_gather_hip(
+                rows, TOPK, WORLD_SIZE, comm, device
+            )
         # every rank draws the same data
         gen = torch.Generator().manual_seed(7)
         for lengths, kind, full_rows in _batches(gen):
@@ -183,7 +189,9 @@ def _run(rank: int, port: int) -> None:
                 assert torch.equal(out, want), f"rank {rank} rows {rows}"
             pulled = int(comm.topk_state[-1]) - pulled_before
             if full_rows is not None:
-                assert (pulled > 0) == full_rows, f"rank {rank} {kind}: {pulled} full rows"
+                assert (pulled > 0) == full_rows, (
+                    f"rank {rank} {kind}: {pulled} full rows"
+                )
 
             (logits, local), _ = cases[0]
             static_logits = torch.zeros_like(logits)
