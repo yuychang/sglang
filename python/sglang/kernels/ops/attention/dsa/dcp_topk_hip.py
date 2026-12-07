@@ -30,6 +30,9 @@ _LOCAL_PER_THREAD = 16
 # A row needing fewer chunks stays in one block: below 3 chunks the merge costs more than
 # the shorter re-reads save on MI355X.
 _LOCAL_MIN_CHUNKS = 3
+# Above this many rows the all-gather path wins on MI355X: the one-launch gather grows by
+# ~0.11 us a row while the all-gather + global pick + compaction stays near 21 us.
+GATHER_MAX_ROWS = 40
 
 
 @cache_once
@@ -162,7 +165,7 @@ def supports_dcp_topk_gather_hip(
         and comm.topk_state.device == device
         and topk == TOPK
         and world == WORLD_SIZE
-        and 0 < rows <= comm.topk_max_rows
+        and 0 < rows <= min(comm.topk_max_rows, GATHER_MAX_ROWS)
     )
 
 

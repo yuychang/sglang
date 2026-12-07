@@ -124,6 +124,7 @@ def _fused(logits, local, lens, table, rank: int, comm):
 
 def _run(rank: int, port: int) -> None:
     from sglang.kernels.ops.attention.dsa.dcp_topk_hip import (
+        GATHER_MAX_ROWS,
         TOPK,
         supports_dcp_topk_gather_hip,
     )
@@ -148,7 +149,11 @@ def _run(rank: int, port: int) -> None:
         gen = torch.Generator().manual_seed(7)
         for lengths, kind, full_rows in _batches(gen):
             rows = len(lengths)
-            assert supports_dcp_topk_gather_hip(rows, TOPK, WORLD_SIZE, comm, device)
+            # the kernel serves up to comm.topk_max_rows; dispatch stops at GATHER_MAX_ROWS
+            assert rows <= comm.topk_max_rows
+            assert supports_dcp_topk_gather_hip(
+                rows, TOPK, WORLD_SIZE, comm, device
+            ) == (rows <= GATHER_MAX_ROWS)
             lens = torch.tensor(lengths, dtype=torch.int32)
             pages = -(-max(lengths) // SPAN)
             table = (
