@@ -3,7 +3,8 @@ versus the fused gather. Compute-only excludes AG and is not the dispatch baseli
 
     python test/manual/kernels/bench_dcp_topk_gather_hip.py [--rows 8,16,32] [--context 43520]
 
-Each graph rotates through 24 layers' inputs. Small batches can fit in cache.
+Cold L2: every layer zeroes a 512 MB buffer before its work, and a flush-only graph
+is subtracted, so small batches are not measured hot. Results do not depend on the flush.
 """
 
 import argparse
@@ -19,6 +20,7 @@ PAGE = 64
 SPAN = PAGE * WORLD_SIZE
 LAYERS = 24
 REPLAYS = 300
+FLUSH_BYTES = 512 << 20
 
 
 class _Group:
@@ -92,6 +94,7 @@ def _run(
         # The top-k signal communicator's input pool is too small to stage the score rows.
         ag = CustomAllreduce(group.cpu_group, device, max_size=16 << 20)
         assert not ag.disabled
+        flush = torch.empty(FLUSH_BYTES, dtype=torch.uint8, device=device)
         for rows in row_counts:
             table = torch.arange(
                 rows * (-(-context // SPAN)), dtype=torch.int32, device=device
@@ -103,8 +106,10 @@ def _run(
 
             assert ag.should_custom_ag(own[0][0])
 
-            def unfused(*, exchange=False):
+            def unfused(*, exchange=False, cold=False):
                 for g, (scores, positions) in zip(gathered, own):
+                    if cold:
+                        flush.zero_()
                     if exchange:
                         if (
                             torch.cuda.is_current_stream_capturing()
@@ -131,8 +136,10 @@ def _run(
                     )
                 return out, out_len
 
-            def fused():
+            def fused(*, cold=False):
                 for scores, positions in own:
+                    if cold:
+                        flush.zero_()
                     out = torch.empty((rows, TOPK), dtype=torch.int32, device=device)
                     out_len = torch.empty(rows, dtype=torch.int32, device=device)
                     dcp_topk_gather_hip(
@@ -140,11 +147,17 @@ def _run(
                     )
                 return out, out_len
 
+            flush_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(flush_graph):
+                for _ in own:
+                    flush.zero_()
+            _time(flush_graph, 20)
+
             times = []
             for name, body in (
-                ("compute", unfused),
-                ("current", lambda: unfused(exchange=True)),
-                ("fused", fused),
+                ("compute", lambda: unfused(cold=True)),
+                ("current", lambda: unfused(exchange=True, cold=True)),
+                ("fused", lambda: fused(cold=True)),
             ):
                 body()
                 torch.cuda.synchronize()
@@ -164,7 +177,9 @@ def _run(
                     )
                     assert all(matches), (name, rows, matches)
                 pulled_before = int(comm.topk_state[-1])
-                times.append([_time(graph, replays) for _ in range(3)])
+                cold_times = [_time(graph, replays) for _ in range(3)]
+                flush_times = [_time(flush_graph, replays) for _ in range(3)]
+                times.append([c - f for c, f in zip(cold_times, flush_times)])
                 full_rows = int(comm.topk_state[-1]) - pulled_before
             launches = 3 * replays * LAYERS * rows
             timings = [None] * WORLD_SIZE
