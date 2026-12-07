@@ -1,17 +1,15 @@
-"""DCP8 top-2048 exchange on eight gfx950 GPUs: dcp_topk_gather_hip against the
-dcp_global_slots_hip + localize-compact it replaces (the all-gather between them is not
-timed here; take it from a served trace).
+"""DCP8 top-2048 exchange on eight gfx950 GPUs: AITER AG + global select + localize
+versus the fused gather. Compute-only excludes AG and is not the dispatch baseline.
 
     python test/manual/kernels/bench_dcp_topk_gather_hip.py [--rows 8,16,32] [--context 43520]
 
-Each rank replays one CUDA graph of LAYERS launches over LAYERS different inputs, so a
-launch never finds its own scores in L2; the ranks replay in lockstep.
+Each graph rotates through 24 layers' inputs. Small batches can fit in cache.
 """
 
 import argparse
-import multiprocessing
 import socket
 import time
+from contextlib import nullcontext
 
 import torch
 import torch.distributed as dist
@@ -60,12 +58,17 @@ def _time(graph, replays: int) -> float:
     return (time.perf_counter() - start) / replays / LAYERS * 1e6
 
 
-def _run(rank: int, port: int, row_counts: list[int], context: int, queue) -> None:
+def _run(
+    rank: int, port: int, row_counts: list[int], context: int, replays: int
+) -> None:
+    from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
+
     from sglang.kernels.ops.attention.dsa.dcp_topk_hip import (
         TOPK,
         dcp_global_slots_hip,
         dcp_topk_gather_hip,
     )
+    from sglang.srt.distributed.parallel_state import _aiter_capture_registered
     from sglang.srt.layers.attention.dsa.dcp_a2a_comm_hip import (
         destroy_all_dcp_ll_comms_hip,
         init_dcp_ll_comm_hip,
@@ -86,6 +89,9 @@ def _run(rank: int, port: int, row_counts: list[int], context: int, queue) -> No
     try:
         comm = init_dcp_ll_comm_hip(group, device)
         assert comm is not None
+        # The top-k signal communicator's 4 KiB input pool cannot stage these scores.
+        ag = CustomAllreduce(group.cpu_group, device, max_size=16 << 20)
+        assert not ag.disabled
         for rows in row_counts:
             table = torch.arange(
                 rows * (-(-context // SPAN)), dtype=torch.int32, device=device
@@ -95,8 +101,18 @@ def _run(rank: int, port: int, row_counts: list[int], context: int, queue) -> No
             gathered = [torch.cat([s for s, _ in cand]) for _, cand in layers]
             own = [cand[rank] for _, cand in layers]
 
-            def unfused():
-                for g, (_, positions) in zip(gathered, own):
+            assert ag.should_custom_ag(own[0][0])
+
+            def unfused(*, exchange=False):
+                for g, (scores, positions) in zip(gathered, own):
+                    if exchange:
+                        if (
+                            torch.cuda.is_current_stream_capturing()
+                            and _aiter_capture_registered(ag)
+                        ):
+                            g = ag.all_gather_reg(scores, dim=0)
+                        else:
+                            g = ag.all_gather_unreg(scores, dim=0)
                     slots = torch.empty((rows, TOPK), dtype=torch.int32, device=device)
                     dcp_global_slots_hip(
                         g, positions, lens, table, slots, SPAN, WORLD_SIZE, rank
@@ -113,6 +129,7 @@ def _run(rank: int, port: int, row_counts: list[int], context: int, queue) -> No
                         rank,
                         TOPK=TOPK,
                     )
+                return out, out_len
 
             def fused():
                 for scores, positions in own:
@@ -121,22 +138,48 @@ def _run(rank: int, port: int, row_counts: list[int], context: int, queue) -> No
                     dcp_topk_gather_hip(
                         scores, positions, lens, table, out, out_len, SPAN, comm
                     )
+                return out, out_len
 
-            times = {}
-            for name, body in (("unfused", unfused), ("fused", fused)):
+            times = []
+            for name, body in (
+                ("compute", unfused),
+                ("current", lambda: unfused(exchange=True)),
+                ("fused", fused),
+            ):
                 body()
                 torch.cuda.synchronize()
                 dist.barrier()
                 graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    body()
+                capture = ag.capture() if name == "current" else nullcontext()
+                with capture, torch.cuda.graph(graph):
+                    result = body()
                 _time(graph, 20)
+                if name == "compute":
+                    expected = result
+                else:
+                    matches = [None] * WORLD_SIZE
+                    dist.all_gather_object(
+                        matches, all(torch.equal(x, y) for x, y in zip(expected, result))
+                    )
+                    assert all(matches), (name, rows, matches)
                 pulled_before = int(comm.topk_state[2])
-                times[name] = min(_time(graph, REPLAYS) for _ in range(3))
+                times.append([_time(graph, replays) for _ in range(3)])
                 full_rows = int(comm.topk_state[2]) - pulled_before
-            launches = 3 * REPLAYS * LAYERS * rows
-            queue.put((rank, rows, times["unfused"], times["fused"], full_rows / launches))
-            dist.barrier()
+            launches = 3 * replays * LAYERS * rows
+            timings = [None] * WORLD_SIZE
+            dist.all_gather_object(timings, times)
+            if rank == 0:
+                # Choose the repetition whose slowest rank finishes first.
+                cells = []
+                for path in range(len(times)):
+                    trials = list(zip(*(t[path] for t in timings)))
+                    best = min(trials, key=max)
+                    cells.append(f"{best[0]:9.2f} /{max(best):7.2f}")
+                print(
+                    f"{rows:5d} {' '.join(cells)} {full_rows / launches:14.2%}",
+                    flush=True,
+                )
+        ag.close()
     finally:
         destroy_all_dcp_ll_comms_hip(group)
         dist.destroy_process_group()
@@ -146,36 +189,21 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--rows", default="6,12,18,30,42,64,84,96,128")
     parser.add_argument("--context", type=int, default=43520)
+    parser.add_argument("--replays", type=int, default=REPLAYS)
     args = parser.parse_args()
     row_counts = [int(r) for r in args.rows.split(",")]
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("", 0))
         port = sock.getsockname()[1]
-    context = multiprocessing.get_context("spawn")
-    queue = context.Queue()
-    processes = [
-        context.Process(target=_run, args=(rank, port, row_counts, args.context, queue))
-        for rank in range(WORLD_SIZE)
-    ]
-    for process in processes:
-        process.start()
-    results = [queue.get(timeout=1800) for _ in range(WORLD_SIZE * len(row_counts))]
-    for process in processes:
-        process.join(60)
-    print(f"context {args.context}, us a launch (rank 0 / worst rank)")
+    print(f"context {args.context}, us per layer (rank 0 / worst rank)")
     print(
-        f"{'rows':>5} {'global+localize':>18} {'gather (one launch)':>22}"
+        f"{'rows':>5} {'global+localize':>18} {'with AITER AG':>18} {'gather (one launch)':>22}"
         f" {'full-row pulls':>15}"
     )
-    for rows in row_counts:
-        mine = [r for r in results if r[1] == rows]
-        r0 = next(r for r in mine if r[0] == 0)
-        print(
-            f"{rows:>5} {r0[2]:>9.1f} /{max(r[2] for r in mine):>6.1f}"
-            f" {r0[3]:>13.1f} /{max(r[3] for r in mine):>6.1f}"
-            f" {r0[4]:>14.1%}"
-        )
+    torch.multiprocessing.spawn(
+        _run, args=(port, row_counts, args.context, args.replays), nprocs=WORLD_SIZE
+    )
 
 
 if __name__ == "__main__":
