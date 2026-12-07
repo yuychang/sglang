@@ -20,21 +20,20 @@ _VECS_PER_SLOT: int = MAX_HEAD_DIM // 8 + 1
 _A2A_DATA_BYTES: int = 2 * MAX_SLOTS * WORLD_SIZE * _VECS_PER_SLOT * 16
 # csrc/dsa/dcp_topk_gather_hip.cuh shares the IPC memory: two halves of [rows, kRowWords]
 # words (2048 fp32 scores, 512 cut keys, a 4-word header) after the a2a data, and one flag word
-# per rank after the a2a flags. 128 rows cover the DCP8 recipes' verify batches (16 x 6).
+# per row per rank after the a2a flags. 128 rows cover the DCP8 recipes' verify batches (16 x 6).
 TOPK_MAX_ROWS: int = 128
 _TOPK_ROW_WORDS: int = 2048 + 512 + 4
 TOPK_DATA_OFFSET: int = _A2A_DATA_BYTES
 _TOPK_DATA_BYTES: int = 2 * TOPK_MAX_ROWS * _TOPK_ROW_WORDS * 4
 DATA_BYTES: int = _A2A_DATA_BYTES + _TOPK_DATA_BYTES
-_FLAG_BYTES: int = (NUM_BLOCKS + 1) * WORLD_SIZE * 4
+_FLAG_BYTES: int = (NUM_BLOCKS + TOPK_MAX_ROWS) * WORLD_SIZE * 4
 
 
 class DcpLLComm(NamedTuple):
     comm: CustomAllreduce
     data_ptrs: torch.Tensor
     epochs: torch.Tensor
-    # {epoch, rows published, rows that pulled full rows (cumulative)} of the top-k gather;
-    # None where it is not set up
+    # Per-row epochs, followed by the cumulative count of full-row pulls.
     topk_state: Optional[torch.Tensor] = None
     # the top-k gather runs one block a row, all resident at once
     topk_max_rows: int = 0
@@ -66,7 +65,7 @@ def create_dcp_ll_comm(
             return None
         data_ptrs = torch.tensor(data_ptrs_list, dtype=torch.int64, device="cpu")
         epochs = torch.zeros(NUM_BLOCKS, dtype=torch.int32, device=device)
-        topk_state = torch.zeros(3, dtype=torch.int32, device=device)
+        topk_state = torch.zeros(TOPK_MAX_ROWS + 1, dtype=torch.int32, device=device)
         compute_units = torch.cuda.get_device_properties(device).multi_processor_count
         # Pre-compile JIT module outside graph capture.
         _module()

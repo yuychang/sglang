@@ -145,6 +145,8 @@ def _run(rank: int, port: int) -> None:
     try:
         comm = init_dcp_ll_comm_hip(group, device)
         assert comm is not None
+        for rows in (0, comm.topk_max_rows + 1):
+            assert not supports_dcp_topk_gather_hip(rows, TOPK, WORLD_SIZE, comm, device)
         # every rank draws the same data
         gen = torch.Generator().manual_seed(7)
         for lengths, kind, full_rows in _batches(gen):
@@ -173,13 +175,13 @@ def _run(rank: int, port: int) -> None:
             lens = lens.to(device)
 
             # consecutive launches alternate the two halves of the IPC buffer
-            pulled_before = int(comm.topk_state[2])
+            pulled_before = int(comm.topk_state[-1])
             for (logits, local), (want, want_len) in cases + cases[:1]:
                 out, out_len = _fused(logits, local, lens, table, rank, comm)
                 torch.cuda.synchronize()
                 assert torch.equal(out_len, want_len), f"rank {rank} rows {rows}"
                 assert torch.equal(out, want), f"rank {rank} rows {rows}"
-            pulled = int(comm.topk_state[2]) - pulled_before
+            pulled = int(comm.topk_state[-1]) - pulled_before
             if full_rows is not None:
                 assert (pulled > 0) == full_rows, f"rank {rank} {kind}: {pulled} full rows"
 

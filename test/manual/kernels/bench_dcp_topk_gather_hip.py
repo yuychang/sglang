@@ -89,7 +89,7 @@ def _run(
     try:
         comm = init_dcp_ll_comm_hip(group, device)
         assert comm is not None
-        # The top-k signal communicator's 4 KiB input pool cannot stage these scores.
+        # The top-k signal communicator's input pool is too small to stage the score rows.
         ag = CustomAllreduce(group.cpu_group, device, max_size=16 << 20)
         assert not ag.disabled
         for rows in row_counts:
@@ -162,9 +162,9 @@ def _run(
                         matches, all(torch.equal(x, y) for x, y in zip(expected, result))
                     )
                     assert all(matches), (name, rows, matches)
-                pulled_before = int(comm.topk_state[2])
+                pulled_before = int(comm.topk_state[-1])
                 times.append([_time(graph, replays) for _ in range(3)])
-                full_rows = int(comm.topk_state[2]) - pulled_before
+                full_rows = int(comm.topk_state[-1]) - pulled_before
             launches = 3 * replays * LAYERS * rows
             timings = [None] * WORLD_SIZE
             dist.all_gather_object(timings, times)
