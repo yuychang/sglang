@@ -30,9 +30,8 @@ _LOCAL_PER_THREAD = 16
 # A row needing fewer chunks stays in one block: below 3 chunks the merge costs more than
 # the shorter re-reads save on MI355X.
 _LOCAL_MIN_CHUNKS = 3
-# Above this many rows the all-gather path wins on MI355X: the one-launch gather grows by
-# ~0.11 us a row while the all-gather + global pick + compaction stays near 21 us.
-GATHER_MAX_ROWS = 40
+# On MI355X the gather wins through the IPC row limit when the baseline includes score exchange.
+GATHER_MAX_ROWS = 128
 
 
 @cache_once
