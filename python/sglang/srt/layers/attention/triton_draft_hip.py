@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Dict, Optional
 import torch
 
 from sglang.kernels.ops.attention.mla_window_indices import mla_window_sparse_indices
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import is_gfx95_supported
 from sglang.srt.utils.aiter import use_aiter
