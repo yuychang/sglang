@@ -9,6 +9,7 @@ import torch
 
 from sglang.kernels.ops.attention.dsa.fp4_index_hip import indexer_q_fp4_head_gate
 from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
+from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
 from sglang.srt.layers.attention.dsa import (
     dsa_fused_front_hip,
     dsa_indexer_hip,
@@ -75,6 +76,7 @@ class RocmNoPEPrologue:
         # forward also stores here; it shares index_layer, resolving it on its first arm
         self.front_kv: Optional[dsa_fused_front_hip.FrontKv] = None
         self.front_layer_resolved = False
+        self._fp4_front_static_ok: Optional[bool] = None
 
     def merge_k_gate(self, indexer) -> None:
         self.k_gate_weight = None
@@ -118,6 +120,7 @@ class RocmNoPEPrologue:
         forward_batch,
         layer_id: int,
         act_quant,
+        mla_rows: Optional[Fp8DsMlaRows] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         fuse_k_norm = self.mono_k_norm and dsa_indexer_hip.fuse_index_k_norm(
             indexer, forward_batch
@@ -154,6 +157,28 @@ class RocmNoPEPrologue:
             if fused is not None:
                 return fused
         else:
+            if self._fp4_front_static_ok is None:
+                self._fp4_front_static_ok = dsa_indexer_hip.fp4_index_front_static_ok(
+                    indexer
+                )
+            if dsa_indexer_hip.fuse_fp4_index_front(
+                indexer,
+                forward_batch,
+                num_rows=key.shape[0],
+                device=key.device,
+                static_ok=self._fp4_front_static_ok,
+            ):
+                fused = dsa_indexer_hip.fp4_index_front_prenorm(
+                    indexer=indexer,
+                    forward_batch=forward_batch,
+                    layer_id=layer_id,
+                    key=key,
+                    query=query,
+                    gate=gate,
+                    mla_rows=mla_rows,
+                )
+                if fused is not None:
+                    return fused
             if self.fused_index_prep:
                 if self.index_layer is None:
                     self.index_layer = dsa_prologue_hip.index_layer(indexer)

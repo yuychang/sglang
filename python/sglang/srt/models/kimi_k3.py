@@ -185,6 +185,7 @@ if _is_gfx95:
     from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import (
         aggregate_stream_hip,
         gather_stream_rows_hip,
+        has_mono_output_gate_hip,
         k3_bf16_gemm_hip,
         kda_f_b_gemm_hip,
         mono_output_gate_hip,
@@ -3110,8 +3111,16 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             def _gated_o_proj_forward(x, *args, **kwargs):
                 gate_input = self._gate_hidden_states
                 self._gate_hidden_states = None
-                if gate_input is not None and not isinstance(x, tuple):
-                    gate = self._compute_output_gate(gate_input)
+                cached_gate = getattr(self, "_cached_output_gate", None)
+                self._cached_output_gate = None
+                if (
+                    gate_input is not None or cached_gate is not None
+                ) and not isinstance(x, tuple):
+                    gate = (
+                        cached_gate
+                        if cached_gate is not None
+                        else self._compute_output_gate(gate_input)
+                    )
                     from sglang.kernels.ops.elementwise import mla_output_gate
 
                     if mla_output_gate.covered(x, gate):
@@ -3196,6 +3205,8 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
     def _fork_output_gate(self, hidden_states: torch.Tensor) -> None:
         """Fork early, but record the gate after attention to limit replay streams."""
         self._gate_pending_stream = None
+        if _is_gfx95 and has_mono_output_gate_hip(self):
+            return
         if (
             self._gate_alt_stream is not None
             and get_is_capture_mode()
@@ -3213,15 +3224,20 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         if self.front_output_gate is not None:
             gate, self.front_output_gate = self.front_output_gate, None
             # join the gate branch forked before the merged GEMM ran
-            return mono_output_gate_hip({"gate": gate}, alt)
-        pre = self.__dict__.get("_mono_pre") if _is_gfx95 else None
-        if pre is not None and "gate" in pre:
-            return mono_output_gate_hip(pre, alt)
+            if alt is not None:
+                torch.cuda.current_stream().wait_stream(alt)
+            return gate
+        if _is_gfx95:
+            mono_gate = mono_output_gate_hip(self, alt)
+            if mono_gate is not None:
+                return mono_gate
         if alt is None:
             return self.g_proj(hidden_states)[0]
-        with torch.cuda.stream(alt):
-            gate, _ = self.g_proj(hidden_states)
-        torch.cuda.current_stream().wait_stream(alt)
+        try:
+            with torch.cuda.stream(alt):
+                gate, _ = self.g_proj(hidden_states)
+        finally:
+            torch.cuda.current_stream().wait_stream(alt)
         return gate
 
     def forward(
