@@ -296,7 +296,7 @@ emit_own(const Params& p, int row, Keys& keys, const Threshold& t, Smem& sm, boo
     }
   });
   taken = wave_sum(taken);
-  if ((tid & 63) == 0) sm.wave_min[tid >> 6] = taken;
+  if ((tid & 63) == 63) sm.wave_min[tid >> 6] = taken;
   lds_barrier();
   int count = static_cast<int>(total_own_greater);
 #pragma unroll
