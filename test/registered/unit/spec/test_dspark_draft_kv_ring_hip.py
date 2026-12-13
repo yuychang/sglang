@@ -171,6 +171,7 @@ class TestDSparkDraftKVRingHipUnit(CustomTestCase):
         )
         worker = object.__new__(dspark_worker_v2.DSparkWorkerV2)
         worker._hosts_draft = True
+        worker._verify_planner = SimpleNamespace(is_compact_mode=False)
         worker._draft_worker = SimpleNamespace(init_attention_backends=lambda: None)
         worker.draft_parallel_layout = None
         worker._target_worker = SimpleNamespace(
@@ -221,15 +222,21 @@ class TestDSparkDraftKVRingHipUnit(CustomTestCase):
             self.assertIs(worker._build_hicache_draft_plan(), base_plan)
 
         # Non-last PP ranks return early in __init__ and still serve _build_hicache_draft_plan().
+        draft_config = SimpleNamespace(hf_config=SimpleNamespace(architectures=[]))
         target_worker = SimpleNamespace(
             device="cpu",
-            model_runner=SimpleNamespace(model_config=SimpleNamespace()),
+            model_runner=SimpleNamespace(
+                model_config=SimpleNamespace(),
+                spec_aux_config=SimpleNamespace(draft_model_config=draft_config),
+            ),
             random_seed=0,
         )
-        fake_pp = SimpleNamespace(is_last_rank=False)
+        fake_pp = SimpleNamespace(
+            is_last_rank=False, world_size=2, broadcast_object=lambda value, src: value
+        )
         with (
             get_context().override_server_args(model_path="dummy"),
-            get_parallel().override(pp_group=fake_pp),
+            get_parallel().override(pp_size=2, pp_group=fake_pp),
             patch.object(BaseSpecWorker, "__init__", lambda self, *a, **k: None),
             patch.object(
                 BaseSpecWorker, "_build_hicache_draft_plan", lambda self: base_plan
