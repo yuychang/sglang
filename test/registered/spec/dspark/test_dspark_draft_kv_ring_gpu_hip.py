@@ -67,6 +67,7 @@ class TestDSparkDraftKVRingHipGpu(CustomTestCase):
             draft_model_runner=SimpleNamespace(
                 token_to_kv_pool=object(), runner_ids=None
             ),
+            draft_model=None,
             swa_ring_size=None,
             draft_kv_ring=ring,
             ids_for=pool_ids(sum(prefill_lens)),
