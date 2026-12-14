@@ -4368,6 +4368,35 @@ class TestPrefillTokenBudget(CustomTestCase):
         self.assertEqual(len(args._resolved_overrides), decisions)
 
 
+class TestMlaPrefillCudaGraphDefault(CustomTestCase):
+    def _resolve_prefill_max_bs(self, post_capture):
+        args = ServerArgs(
+            model_path="dummy",
+            mem_fraction_static=0.8,
+            chunked_prefill_size=16384,
+            cuda_graph_config=CudaGraphConfig(prefill=PhaseConfig()),
+        )
+        with (
+            patch(
+                "sglang.srt.arg_groups.memory_hook.use_mla_backend",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                return_value=180 * 1024,
+            ),
+            envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING.override(post_capture),
+        ):
+            handle_gpu_memory_settings(args)
+        return resolution_result(args, "cuda_graph_config").prefill.max_bs
+
+    def test_mla_prefill_graph_caps_at_8192(self):
+        self.assertEqual(self._resolve_prefill_max_bs(False), 8192)
+
+    def test_post_capture_sizing_graphs_the_whole_chunk(self):
+        self.assertEqual(self._resolve_prefill_max_bs(True), 16384)
+
+
 class TestDecodeCudaGraphCeilingByMemoryTier(CustomTestCase):
     def _resolve_decode(self, gpu_mem_mb, tp_size, max_bs=None, **overrides):
         args = ServerArgs(
@@ -4714,11 +4743,11 @@ class TestDeepEPv2Args(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "instance connector"):
             handle_a2a_moe(args)
 
-    def test_direct_mode_rejected_across_nodes(self):
-        # direct is NVLink-only; multi-node must ask for hybrid up front.
+    def test_direct_mode_warns_across_nodes(self):
         args = self._args(moe_runner_backend="deep_gemm", nnodes=2)
-        with self.assertRaisesRegex(ValueError, "--deepep-v2-mode hybrid"):
+        with self.assertLogs("sglang.srt.arg_groups.moe_hook", level="WARNING") as logs:
             handle_a2a_moe(args)
+        self.assertTrue(any("one NVLink domain" in message for message in logs.output))
         handle_a2a_moe(
             self._args(
                 moe_runner_backend="deep_gemm", nnodes=2, deepep_v2_mode="hybrid"
