@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Optional
 
 from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
+from sglang.kernels import spec
 from sglang.kernels.spec import KernelBackend
 
 if TYPE_CHECKING:
@@ -69,6 +70,12 @@ for _mod, _fn in _TRITON_KERNELS:
     register_op(f"kvcache.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
+register_op(
+    "kvcache.set_mla_kv_buffer_fp8_ds_mla_triton",
+    KernelBackend.TRITON,
+    spec.CUDA_OR_HIP,
+    module="mla_buffer",
+)
 register_op(
     "kvcache.store_fp4_index_k_cache",
     KernelBackend.TRITON,
