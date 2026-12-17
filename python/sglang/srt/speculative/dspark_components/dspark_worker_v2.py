@@ -51,6 +51,9 @@ from sglang.srt.speculative.draft_worker_common import (
     make_draft_block_spec_info,
     make_draft_sampler_capture_hook,
 )
+from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator import (
+    block_accept_estimate_enabled,
+)
 from sglang.srt.speculative.dspark_components.dspark_config import (
     DSV4_DRAFT_ATTENTION_BACKEND,
     draft_uses_compressed_kv_attention,
@@ -161,6 +164,24 @@ def _draft_requires_dp_sync(draft_spec: DraftParallelSpec) -> bool:
     return (
         get_parallel().attn_dp_enabled
         and draft_spec.tp_execution is DraftTPExecution.TARGET_LAYOUT
+    )
+
+
+def _should_use_sharded_accept(
+    *,
+    greedy_draft: bool,
+    acceptance_estimator,
+    markov_head,
+    target_vocab_size: int,
+) -> bool:
+    return (
+        is_hip()
+        and not greedy_draft
+        and acceptance_estimator is None
+        and not block_accept_estimate_enabled()
+        and markov_head is not None
+        and markov_head.vocab_shard is not None
+        and int(markov_head.vocab_size) == int(target_vocab_size)
     )
 
 
@@ -451,12 +472,11 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         self._greedy_draft = envs.SGLANG_DSPARK_USE_GREEDY_DRAFT.get()
         markov_head = self.draft_model.markov_head
-        self._sharded_accept = (
-            is_hip()
-            and not self._greedy_draft
-            and self._acceptance_estimator is None
-            and markov_head is not None
-            and markov_head.vocab_shard is not None
+        self._sharded_accept = _should_use_sharded_accept(
+            greedy_draft=self._greedy_draft,
+            acceptance_estimator=self._acceptance_estimator,
+            markov_head=markov_head,
+            target_vocab_size=target_model_config.vocab_size,
         )
         if self._sharded_accept and self._target_tp_rank == 0:
             logger.info("DSpark sampling accept runs on the vocab shards.")
