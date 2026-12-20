@@ -145,18 +145,7 @@ SGL_DEVICE void block_exclusive_scan3(
 }
 
 // This rank's candidates of the row: thread t holds e = t and e = t + kThreads.
-struct OwnKeys {
-  uint32_t key[kPerRank];
-  uint32_t valid;
-
-  template <class F>
-  SGL_DEVICE void for_each(F&& f) {
-#pragma unroll
-    for (int j = 0; j < kPerRank; ++j) {
-      if ((valid >> j) & 1u) f(key[j], j);
-    }
-  }
-};
+using OwnKeys = CandidateKeys<1>;
 
 // Each pair of waves owns four adjacent keys per lane from one peer.
 struct CutKeys {
@@ -203,7 +192,7 @@ publish_row(const Params& p, const OwnKeys& own_keys, int n_own, const float* ow
         if (high_bits(u, shift) == prefix) atomicAdd(&hist[(u >> s) & mask], 1u);
       });
       lds_barrier();
-      pick_digit(hist, sm, static_cast<int>(mask) + 1, need);
+      pick_digit(hist, sm, need);
       lds_barrier();
       prefix = (prefix << width) | sm.pick[0];
       shift = s;
@@ -296,7 +285,7 @@ emit_own(const Params& p, int row, Keys& keys, const Threshold& t, Smem& sm, boo
     }
   });
   taken = wave_sum(taken);
-  if ((tid & 63) == 0) sm.wave_min[tid >> 6] = taken;
+  if ((tid & 63) == 63) sm.wave_min[tid >> 6] = taken;
   lds_barrier();
   int count = static_cast<int>(total_own_greater);
 #pragma unroll
