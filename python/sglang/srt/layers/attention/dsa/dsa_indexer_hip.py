@@ -539,7 +539,7 @@ def fp4_index_front_prenorm(
     dcp_size, dcp_rank = _index_k_dcp()
     kn = indexer.k_norm
     k_payload, k_scale = pool.get_index_k_fp4_buffers(layer_id)
-    q_3d = query.view(-1, indexer.n_heads, indexer.head_dim)
+    q_3d = query.unflatten(-1, (indexer.n_heads, indexer.head_dim))
     if not fp4_index_hip.front_operands_covered(
         key=key,
         norm_weight=kn.weight,

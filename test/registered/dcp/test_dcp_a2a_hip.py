@@ -22,6 +22,41 @@ def _fake_comm(device: torch.device) -> dcp_a2a_hip.DcpLLComm:
     )
 
 
+def test_dcp_a2a_hip_output_gate_eligibility_contracts() -> None:
+    """Negative-branch contract: _prepare_fused_gate validates D, dtype, shape, and stride."""
+    cpu = torch.device("cpu")
+    assert dcp_a2a_hip._prepare_fused_gate(None, 8, 12, 128, cpu) is None
+    assert (
+        dcp_a2a_hip._prepare_fused_gate(
+            torch.zeros(8, 1536, dtype=torch.bfloat16), 8, 12, 128, cpu
+        )
+        is None
+    )
+    if torch.cuda.is_available():
+        dev = torch.device("cuda:0")
+        # Strided [8, 1536] from front [8, 3808] buffer uses zero-copy span with row_vecs = 3808 // 8.
+        strided_gate = torch.zeros(8, 3808, dtype=torch.bfloat16, device=dev)[:, 2272:]
+        spec = dcp_a2a_hip._prepare_fused_gate(strided_gate, 8, 12, 128, dev)
+        assert spec is not None
+        span, row_vecs = spec
+        assert row_vecs == 3808 // 8
+        assert span.data_ptr() == strided_gate.data_ptr()
+        # Wrong D (512), wrong width, or wrong dtype return None (trigger fallback).
+        assert dcp_a2a_hip._prepare_fused_gate(strided_gate, 8, 12, 512, dev) is None
+        assert (
+            dcp_a2a_hip._prepare_fused_gate(
+                torch.zeros(8, 1535, dtype=torch.bfloat16, device=dev), 8, 12, 128, dev
+            )
+            is None
+        )
+        assert (
+            dcp_a2a_hip._prepare_fused_gate(
+                torch.zeros(8, 1536, dtype=torch.float16, device=dev), 8, 12, 128, dev
+            )
+            is None
+        )
+
+
 def test_dcp_a2a_hip_shape_eligibility_rejects_cpu_and_none_comm() -> None:
     """Negative-branch contract: CPU tensors and a None communicator are rejected."""
     cpu_comm = _fake_comm(torch.device("cpu"))
@@ -397,6 +432,58 @@ def _masked_replay_worker(rank: int, port: int) -> None:
             ).item()
             assert cos >= 0.999999, f"rank {rank} B={batch_size} replay cos={cos}"
             dist.barrier()
+
+        # Verify fused sigmoid output_gate epilogue on strided [B, 1536] (stride [3808, 1]), D=128.
+        from sglang.kernels.ops.elementwise import mla_output_gate
+
+        batch_g = 16
+        torch.manual_seed(1200 + rank)
+        cp_out_g = torch.randn((batch_g, 96, 128), dtype=torch.bfloat16, device=device)
+        cp_lse_g = (
+            torch.randn((batch_g, 96), dtype=torch.float32, device=device) * 0.5
+        )
+        gate_buf = torch.randn((batch_g, 3808), dtype=torch.bfloat16, device=device)
+        gate_strided = gate_buf[:, 2272:]
+        cap_stream = dcp_a2a_comm_hip._get_capture_stream(device)
+        with torch.cuda.stream(cap_stream):
+            unfused = dcp_a2a_comm_hip.dcp_a2a_lse_reduce_or_fallback_hip(
+                cp_out_g, cp_lse_g, group, is_lse_base_on_e=True, comm_backend="a2a"
+            )
+            fused_eager = dcp_a2a_comm_hip.dcp_a2a_lse_reduce_or_fallback_hip(
+                cp_out_g,
+                cp_lse_g,
+                group,
+                is_lse_base_on_e=True,
+                comm_backend="a2a",
+                output_gate=gate_strided,
+            )
+        torch.cuda.synchronize()
+        expected_gated = mla_output_gate.kimi_k3_mla_output_gate(
+            unfused.flatten(1, 2), gate_strided
+        ).view(batch_g, 12, 128)
+        assert torch.equal(fused_eager, expected_gated), (
+            f"rank {rank} fused gated eager mismatch: "
+            f"max={(fused_eager - expected_gated).abs().max().item()}"
+        )
+        g_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_graph, stream=cap_stream):
+            fused_replay = dcp_a2a_comm_hip.dcp_a2a_lse_reduce_or_fallback_hip(
+                cp_out_g,
+                cp_lse_g,
+                group,
+                is_lse_base_on_e=True,
+                comm_backend="a2a",
+                output_gate=gate_strided,
+            )
+        fused_replay.zero_()
+        torch.cuda.synchronize()
+        with dcp_a2a_comm_hip.dcp_a2a_replay_stream_scope_hip():
+            g_graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(fused_replay, expected_gated), (
+            f"rank {rank} fused gated replay mismatch"
+        )
+        dist.barrier()
     finally:
         dcp_a2a_comm_hip.destroy_all_dcp_ll_comms_hip(group)
         if masked_ptr.value:

@@ -53,6 +53,8 @@ struct Params {
   uint32_t* flags[kWorld];  // uncached IPC flags: [kBlocks][kWorld] uint32
   const uint32_t* self_flags;
   int32_t* __restrict__ epochs;  // [kBlocks], rank-local
+  const uint4* __restrict__ gate;  // optional [B, H_local * D/8] strided by gate_row_vecs
+  int64_t gate_row_vecs;
   int32_t batch_size;
   int32_t h_local;
   int32_t rank;
@@ -96,7 +98,7 @@ SGL_DEVICE uint4 pack_bf16x8(const float a[8]) {
   return make_uint4(ws[0], ws[1], ws[2], ws[3]);
 }
 
-template <int kHeadDim, bool kIsBaseE>
+template <int kHeadDim, bool kIsBaseE, bool kHasGate = false>
 __global__ __launch_bounds__(kThreads) void dcp_a2a_lse_kernel(const Params p) {
   constexpr int kDataVecs = kHeadDim / 8;  // 16 (D=128) or 64 (D=512)
   const int bid = blockIdx.x;
@@ -230,6 +232,19 @@ __global__ __launch_bounds__(kThreads) void dcp_a2a_lse_kernel(const Params p) {
           }
         }
       }
+      if constexpr (kHasGate) {
+        const int64_t gate_off =
+            static_cast<int64_t>(b) * p.gate_row_vecs + static_cast<int64_t>(hl) * kDataVecs + lane;
+        float gvals[8];
+        unpack_bf16x8(p.gate[gate_off], gvals);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          const float xv = __uint_as_float(static_cast<uint32_t>(float_to_bf16_rne(acc[k])) << 16);
+          const float sig = 1.0f / (1.0f + expf(-gvals[k]));
+          const float sv = __uint_as_float(static_cast<uint32_t>(float_to_bf16_rne(sig)) << 16);
+          acc[k] = xv * sv;
+        }
+      }
       p.out[out_row + lane] = pack_bf16x8(acc);
     }
   }
@@ -241,13 +256,15 @@ __global__ __launch_bounds__(kThreads) void dcp_a2a_lse_kernel(const Params p) {
 
 struct DcpA2aLseKernel {
   static void
-  run(tvm::ffi::TensorView cp_out,
+  run_impl(tvm::ffi::TensorView cp_out,
       tvm::ffi::TensorView cp_lse,
       tvm::ffi::TensorView out,
       int64_t comm,
       tvm::ffi::TensorView data_ptrs,
       tvm::ffi::TensorView epochs,
-      bool is_lse_base_on_e) {
+      bool is_lse_base_on_e,
+      const uint4* gate_ptr,
+      int64_t gate_row_vecs) {
     using namespace host;
     auto B = SymbolicSize{"B"};
     auto H_total = SymbolicSize{"H_total"};
@@ -312,6 +329,8 @@ struct DcpA2aLseKernel {
         .flags = {},
         .self_flags = nullptr,
         .epochs = static_cast<int32_t*>(epochs.data_ptr()),
+        .gate = gate_ptr,
+        .gate_row_vecs = gate_row_vecs,
         .batch_size = static_cast<int32_t>(batch_size),
         .h_local = static_cast<int32_t>(h_local),
         .rank = communicator->rank_,
@@ -326,19 +345,70 @@ struct DcpA2aLseKernel {
 
     const dim3 grid(kBlocks);
     const dim3 block(kThreads);
-    if (head_dim == 128) {
+    if (gate_ptr != nullptr) {
+      RuntimeCheck(head_dim == 128, "fused output gate requires head_dim == 128");
       if (is_lse_base_on_e) {
-        LaunchKernel(grid, block, dev)(dcp_a2a_lse_kernel<128, true>, params);
+        LaunchKernel(grid, block, dev)(dcp_a2a_lse_kernel<128, true, true>, params);
       } else {
-        LaunchKernel(grid, block, dev)(dcp_a2a_lse_kernel<128, false>, params);
+        LaunchKernel(grid, block, dev)(dcp_a2a_lse_kernel<128, false, true>, params);
+      }
+    } else if (head_dim == 128) {
+      if (is_lse_base_on_e) {
+        LaunchKernel(grid, block, dev)(dcp_a2a_lse_kernel<128, true, false>, params);
+      } else {
+        LaunchKernel(grid, block, dev)(dcp_a2a_lse_kernel<128, false, false>, params);
       }
     } else {
       if (is_lse_base_on_e) {
-        LaunchKernel(grid, block, dev)(dcp_a2a_lse_kernel<512, true>, params);
+        LaunchKernel(grid, block, dev)(dcp_a2a_lse_kernel<512, true, false>, params);
       } else {
-        LaunchKernel(grid, block, dev)(dcp_a2a_lse_kernel<512, false>, params);
+        LaunchKernel(grid, block, dev)(dcp_a2a_lse_kernel<512, false, false>, params);
       }
     }
+  }
+
+  static void
+  run(tvm::ffi::TensorView cp_out,
+      tvm::ffi::TensorView cp_lse,
+      tvm::ffi::TensorView out,
+      int64_t comm,
+      tvm::ffi::TensorView data_ptrs,
+      tvm::ffi::TensorView epochs,
+      bool is_lse_base_on_e) {
+    run_impl(cp_out, cp_lse, out, comm, data_ptrs, epochs, is_lse_base_on_e, nullptr, 0);
+  }
+
+  static void
+  run_gated(
+      tvm::ffi::TensorView cp_out,
+      tvm::ffi::TensorView cp_lse,
+      tvm::ffi::TensorView out,
+      tvm::ffi::TensorView gate_span,
+      int64_t gate_row_vecs,
+      int64_t comm,
+      tvm::ffi::TensorView data_ptrs,
+      tvm::ffi::TensorView epochs,
+      bool is_lse_base_on_e) {
+    using namespace host;
+    const int64_t b = out.size(0);
+    const int64_t h_local = out.size(1);
+    const int64_t head_dim = out.size(2);
+    const int64_t row_vecs = (h_local * head_dim) / 8;
+    RuntimeCheck(gate_row_vecs >= row_vecs, "gate_row_vecs must cover H_local * D / 8");
+    RuntimeCheck(reinterpret_cast<uintptr_t>(gate_span.data_ptr()) % 16 == 0, "gate must be 16B aligned");
+    RuntimeCheck(
+        gate_span.size(0) >= 8 * ((b - 1) * gate_row_vecs + row_vecs),
+        "gate_span too small for B rows");
+    run_impl(
+        cp_out,
+        cp_lse,
+        out,
+        comm,
+        data_ptrs,
+        epochs,
+        is_lse_base_on_e,
+        static_cast<const uint4*>(gate_span.data_ptr()),
+        gate_row_vecs);
   }
 };
 

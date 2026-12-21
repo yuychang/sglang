@@ -69,6 +69,7 @@ class RocmNoPEPrologue:
         self.lora_enabled = lora_enabled
         # (key, head gate) of this layer forward's merged front GEMM (dsa_prologue_hip)
         self.front_key_gate: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        self.front_query: Optional[torch.Tensor] = None
         # one launch for k_norm + index-K store + query quant + head gate: the layer's
         # static plan (dsa_prologue_hip.index_layer), resolved on the first forward
         self.fused_index_prep = dsa_prologue_hip.part_enabled("index")
@@ -131,6 +132,9 @@ class RocmNoPEPrologue:
         # run_front sets it in decode / target verify only; clear_front drops a value no
         # layer consumed
         front = self.front_key_gate
+        front_query = self.front_query
+        if front_query is not None:
+            self.front_query = None
         # arm_front sets it in target verify only; consumed by this forward
         front_kv = self.front_kv
         if front_kv is not None:
@@ -140,7 +144,7 @@ class RocmNoPEPrologue:
         elif front is not None:
             self.front_key_gate = None
             key, gate = front
-            query = indexer.wq_b(q_lora)[0]
+            query = front_query if front_query is not None else indexer.wq_b(q_lora)[0]
         else:
             # AITER's fused RMSNorm hands (fp8, scale, bf16); wk and the gate read the bf16
             if isinstance(x, tuple):
@@ -153,7 +157,7 @@ class RocmNoPEPrologue:
                 key, gate = indexer.wk.quant_method.apply(layer, x).split(
                     [indexer.head_dim, indexer.n_heads], dim=-1
                 )
-            query = indexer.wq_b(q_lora)[0]
+            query = front_query if front_query is not None else indexer.wq_b(q_lora)[0]
         if front_kv is not None and front_kv.on_arming_stream():
             # the latent KV is stored here; None: the index plan declined, as
             # index_qk_prep's would
@@ -209,7 +213,7 @@ class RocmNoPEPrologue:
             )
         if indexer.fp4_index_k:
             return indexer_q_fp4_head_gate(
-                query.view(-1, indexer.n_heads, indexer.head_dim),
+                query.unflatten(-1, (indexer.n_heads, indexer.head_dim)),
                 gate,
                 indexer.softmax_scale,
             )

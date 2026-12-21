@@ -202,6 +202,7 @@ def _index_qk_prep_fp4_kernel(
     NUM_Q_PROGRAMS,
     k_stride,
     eps,
+    Q_STRIDE: tl.constexpr,
     HEADS: tl.constexpr,
     GATE_STRIDE: tl.constexpr,
     GATE_SCALE: tl.constexpr,
@@ -217,7 +218,7 @@ def _index_qk_prep_fp4_kernel(
         h = (pid % (64 // HB)) * HB + tl.arange(0, HB)
         live = h < HEADS
         values = tl.load(
-            Q + (t * HEADS + h)[:, None] * 128 + tl.arange(0, 128)[None, :],
+            Q + t * Q_STRIDE + h[:, None] * 128 + tl.arange(0, 128)[None, :],
             mask=live[:, None],
             other=0.0,
         ).to(tl.float32)
@@ -283,9 +284,13 @@ def _check_key_norm(key, norm_weight, norm_bias, loc) -> int:
     return key.shape[0]
 
 
-def _check_query_gate(query, gate) -> tuple[int, int]:
+def _check_query_gate(query, gate, *, allow_row_stride: bool = False) -> tuple[int, int]:
     assert query.dtype == torch.bfloat16 and query.ndim == 3
-    assert query.shape[-1] == HEAD_DIM and query.is_contiguous()
+    assert query.shape[-1] == HEAD_DIM
+    if allow_row_stride:
+        assert query.stride(1) == HEAD_DIM and query.stride(2) == 1
+    else:
+        assert query.is_contiguous()
     tokens, heads, _ = query.shape
     assert gate.shape == (tokens, heads) and gate.stride(-1) == 1
     assert gate.dtype == torch.bfloat16
@@ -390,7 +395,7 @@ def index_qk_prep_fp4(
     as ``store_fp4_index_k`` does."""
     from sglang.kernels.ops.attention.dsa.fp4_index_hip import Fp4IndexQuery
 
-    tokens, heads = _check_query_gate(query, gate)
+    tokens, heads = _check_query_gate(query, gate, allow_row_stride=True)
     assert heads % 16 == 0 and heads <= 64, f"{heads} heads: AITER takes 16-head groups"
     num_keys = _check_key_norm(key, norm_weight, norm_bias, loc)
     # 64-slot pages: [pages, 4096] payload bytes and [pages, 256] scale bytes
@@ -422,6 +427,7 @@ def index_qk_prep_fp4(
             q_programs,
             key.stride(0),
             eps,
+            Q_STRIDE=query.stride(0),
             HEADS=heads,
             GATE_STRIDE=gate.stride(0),
             GATE_SCALE=heads**-0.5,

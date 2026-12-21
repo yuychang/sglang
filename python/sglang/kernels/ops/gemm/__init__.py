@@ -662,3 +662,9 @@ register_op(
 for _fn in ("hc_norm_mix_sm120", "hc_mix_sm120"):
     register_op(f"gemm.{_fn}", KernelBackend.JIT, _SM120, module="hc_mix_sm120")
 del _fn
+
+for _fn in ("dsa_bmm96_wvc", "dsa_bmm96_wkc"):
+    register_op(
+        f"gemm.{_fn}", KernelBackend.JIT, spec.HIP_ONLY, module="dsa_bmm96_hip"
+    )
+del _fn

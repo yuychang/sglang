@@ -3211,6 +3211,29 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             alt.wait_stream(torch.cuda.current_stream())
             self._gate_pending_stream = alt
 
+    def _consume_dcp_fused_output_gate(self) -> Optional[torch.Tensor]:
+        if (
+            not self.use_output_gate
+            or self._gate_hidden_states is None
+            or self.front_output_gate is None
+        ):
+            return None
+        gate = self.front_output_gate
+        if (
+            not gate.is_cuda
+            or gate.dtype != torch.bfloat16
+            or gate.ndim != 2
+            or gate.stride(1) != 1
+            or gate.stride(0) % 8 != 0
+            or gate.data_ptr() % 16 != 0
+        ):
+            return None
+        alt = self._gate_pending_stream
+        self._gate_pending_stream = None
+        self._gate_hidden_states = None
+        self.front_output_gate = None
+        return mono_output_gate_hip({"gate": gate}, alt)
+
     def _compute_output_gate(self, hidden_states: torch.Tensor) -> torch.Tensor:
         alt = self._gate_pending_stream
         self._gate_pending_stream = None

@@ -160,6 +160,7 @@ def clear_front(attn) -> None:
     attn.front_output_gate = None
     if attn.indexer is not None and attn.indexer.rocm_nope_prologue is not None:
         attn.indexer.rocm_nope_prologue.front_key_gate = None
+        attn.indexer.rocm_nope_prologue.front_query = None
 
 
 # ---- index: LayerNorm + index-K store + query quant + head gate
@@ -272,7 +273,7 @@ def index_qk_prep_plan(
         pool.invalidate_index_buffer_for_layer(layer_id)
     dcp_size, dcp_rank = stock._index_k_dcp()
     common = dict(
-        query=query.view(-1, layer.n_heads, 128),
+        query=query.unflatten(-1, (layer.n_heads, 128)),
         gate=gate,
         softmax_scale=layer.softmax_scale,
         key=key,

@@ -96,6 +96,7 @@ def _module() -> Module:
         cuda_files=["dsa/dcp_a2a_hip.cuh"],
         cuda_wrappers=[
             ("run", "dcp_a2a_hip::DcpA2aLseKernel::run"),
+            ("run_gated", "dcp_a2a_hip::DcpA2aLseKernel::run_gated"),
         ],
         extra_include_paths=[f"{AITER_CSRC_DIR}/include"],
         extra_cuda_cflags=["-O3"],
@@ -136,14 +137,47 @@ def dcp_a2a_hip_shape_eligible(
     )
 
 
+def _prepare_fused_gate(
+    output_gate: Optional[torch.Tensor],
+    b: int,
+    h_local: int,
+    d: int,
+    device: torch.device,
+) -> Optional[tuple[torch.Tensor, int]]:
+    if output_gate is None or d != 128:
+        return None
+    width = h_local * d
+    if (
+        not output_gate.is_cuda
+        or output_gate.device != device
+        or output_gate.dtype != torch.bfloat16
+        or output_gate.shape != (b, width)
+    ):
+        return None
+    if (
+        output_gate.stride(1) == 1
+        and output_gate.stride(0) >= width
+        and output_gate.stride(0) % 8 == 0
+        and output_gate.data_ptr() % 16 == 0
+    ):
+        stride0 = output_gate.stride(0)
+        span = output_gate.as_strided(((b - 1) * stride0 + width,), (1,))
+        return span, stride0 // 8
+    contig = output_gate.contiguous()
+    if contig.data_ptr() % 16 == 0:
+        return contig.view(-1), width // 8
+    return None
+
+
 def dcp_a2a_lse_reduce_hip(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
     comm: DcpLLComm,
     *,
     is_lse_base_on_e: bool = True,
+    output_gate: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Fused XGMI pull all-to-all + LSE combine for DCP8 BF16 attention partials."""
+    """Fused XGMI pull all-to-all + LSE combine (and optional sigmoid output gate)."""
     if not (cp_attn_out.is_contiguous() and cp_attn_out.data_ptr() % 16 == 0):
         cp_attn_out = cp_attn_out.clone(memory_format=torch.contiguous_format)
     if not (cp_attn_lse.is_contiguous() and cp_attn_lse.data_ptr() % 4 == 0):
@@ -151,14 +185,23 @@ def dcp_a2a_lse_reduce_hip(
     b, h_total, d = cp_attn_out.shape
     h_local = h_total // WORLD_SIZE
     out = cp_attn_out.new_empty((b, h_local, d))
-    caller_stream = torch.cuda.current_stream(cp_attn_out.device)
-    if (
-        comm.a2a_stream is not None
-        and caller_stream.cuda_stream not in comm.a2a_validated_streams
-    ):
-        pinned = comm.a2a_stream
-        pinned.wait_stream(caller_stream)
-        with torch.cuda.stream(pinned):
+    gate_spec = _prepare_fused_gate(output_gate, b, h_local, d, cp_attn_out.device)
+
+    def _launch() -> None:
+        if gate_spec is not None:
+            gate_span, gate_row_vecs = gate_spec
+            _module().run_gated(
+                cp_attn_out,
+                cp_attn_lse,
+                out,
+                gate_span,
+                gate_row_vecs,
+                int(comm.comm._ptr),
+                comm.data_ptrs,
+                comm.epochs,
+                bool(is_lse_base_on_e),
+            )
+        else:
             _module().run(
                 cp_attn_out,
                 cp_attn_lse,
@@ -168,15 +211,19 @@ def dcp_a2a_lse_reduce_hip(
                 comm.epochs,
                 bool(is_lse_base_on_e),
             )
+
+    caller_stream = torch.cuda.current_stream(cp_attn_out.device)
+    if (
+        comm.a2a_stream is not None
+        and caller_stream.cuda_stream not in comm.a2a_validated_streams
+    ):
+        pinned = comm.a2a_stream
+        pinned.wait_stream(caller_stream)
+        with torch.cuda.stream(pinned):
+            _launch()
         caller_stream.wait_stream(pinned)
     else:
-        _module().run(
-            cp_attn_out,
-            cp_attn_lse,
-            out,
-            int(comm.comm._ptr),
-            comm.data_ptrs,
-            comm.epochs,
-            bool(is_lse_base_on_e),
-        )
+        _launch()
+    if output_gate is not None and gate_spec is None:
+        out = (out.flatten(1, 2) * torch.sigmoid(output_gate)).view(b, h_local, d)
     return out

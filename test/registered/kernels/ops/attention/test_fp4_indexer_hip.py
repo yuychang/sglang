@@ -2009,5 +2009,80 @@ def test_low_ratio_triton_paths_round_half_to_even_like_cuda() -> None:
     check("rope_tail_fake_quant_fp4", fq[0])
 
 
+
+@pytest.mark.parametrize("tokens", [1, 8, 24])
+def test_fp4_indexer_strided_query_matches_contiguous(tokens: int) -> None:
+    """Strided query from merged [q_b_proj_qrep | indexer.wq_b] matches contiguous bit-for-bit."""
+    from sglang.kernels.ops.attention.dsa import dsa_prologue_hip, fp4_index_hip
+
+    torch.manual_seed(17 + tokens)
+    merged = torch.randn(tokens, 22528, dtype=torch.bfloat16, device="cuda")
+    q_strided = merged[:, 18432:].unflatten(-1, (32, 128))
+    q_contig = q_strided.contiguous()
+    gate = torch.randn(tokens, 32, dtype=torch.bfloat16, device="cuda")
+    key = torch.randn(tokens, 128, dtype=torch.bfloat16, device="cuda")
+    nw = torch.randn(128, dtype=torch.float32, device="cuda")
+    nb = torch.randn(128, dtype=torch.float32, device="cuda")
+    loc = torch.arange(1, tokens + 1, dtype=torch.int64, device="cuda")
+    scale = 128**-0.5
+
+    fq_s, w_s = fp4_index_hip.indexer_q_fp4_head_gate(q_strided, gate, scale)
+    fq_c, w_c = fp4_index_hip.indexer_q_fp4_head_gate(q_contig, gate, scale)
+    assert torch.equal(fq_s.payload, fq_c.payload)
+    assert torch.equal(fq_s.scale, fq_c.scale)
+    assert torch.equal(w_s, w_c)
+
+    kp_s = torch.zeros(2, 4096, dtype=torch.uint8, device="cuda")
+    ks_s = torch.zeros(2, 256, dtype=torch.uint8, device="cuda")
+    kp_c = torch.zeros_like(kp_s)
+    ks_c = torch.zeros_like(ks_s)
+    fq_s, w_s = fp4_index_hip.indexer_fp4_front_prenorm(
+        key=key,
+        norm_weight=nw,
+        norm_bias=nb,
+        norm_eps=1e-5,
+        k_payload=kp_s,
+        k_scale=ks_s,
+        loc=loc,
+        query=q_strided,
+        gate=gate,
+        softmax_scale=scale,
+        k_dcp_world_size=8,
+        k_dcp_rank=0,
+    )
+    fq_c, w_c = fp4_index_hip.indexer_fp4_front_prenorm(
+        key=key,
+        norm_weight=nw,
+        norm_bias=nb,
+        norm_eps=1e-5,
+        k_payload=kp_c,
+        k_scale=ks_c,
+        loc=loc,
+        query=q_contig,
+        gate=gate,
+        softmax_scale=scale,
+        k_dcp_world_size=8,
+        k_dcp_rank=0,
+    )
+    assert torch.equal(fq_s.payload, fq_c.payload)
+    assert torch.equal(fq_s.scale, fq_c.scale)
+    assert torch.equal(w_s, w_c)
+    assert torch.equal(kp_s, kp_c) and torch.equal(ks_s, ks_c)
+
+    kp_s.zero_()
+    ks_s.zero_()
+    kp_c.zero_()
+    ks_c.zero_()
+    fq_s, w_s = dsa_prologue_hip.index_qk_prep_fp4(
+        q_strided, gate, scale, key, nw, nb, 1e-5, kp_s, ks_s, loc, dcp_size=8, dcp_rank=0
+    )
+    fq_c, w_c = dsa_prologue_hip.index_qk_prep_fp4(
+        q_contig, gate, scale, key, nw, nb, 1e-5, kp_c, ks_c, loc, dcp_size=8, dcp_rank=0
+    )
+    assert torch.equal(fq_s.payload, fq_c.payload)
+    assert torch.equal(fq_s.scale, fq_c.scale)
+    assert torch.equal(w_s, w_c)
+    assert torch.equal(kp_s, kp_c) and torch.equal(ks_s, ks_c)
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

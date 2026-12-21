@@ -574,6 +574,7 @@ def dcp_a2a_lse_reduce_or_fallback_hip(
     *,
     is_lse_base_on_e: bool = True,
     comm_backend: str = "a2a",
+    output_gate: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Use fused XGMI pull DCP8 all-to-all + LSE combine on gfx950 when collectively active."""
     if comm_backend == "a2a":
@@ -593,14 +594,25 @@ def dcp_a2a_lse_reduce_or_fallback_hip(
                     cp_attn_lse,
                     comm,
                     is_lse_base_on_e=is_lse_base_on_e,
+                    output_gate=output_gate,
                 )
-    return dcp_a2a_lse_reduce(
+    out = dcp_a2a_lse_reduce(
         cp_attn_out,
         cp_attn_lse,
         cp_group,
         is_lse_base_on_e=is_lse_base_on_e,
         comm_backend=comm_backend,
     )
+    if output_gate is not None:
+        from sglang.kernels.ops.elementwise import mla_output_gate
+
+        flat = out.flatten(1, 2)
+        if mla_output_gate.covered(flat, output_gate):
+            flat = mla_output_gate.kimi_k3_mla_output_gate(flat, output_gate)
+        else:
+            flat = flat * torch.sigmoid(output_gate)
+        out = flat.view_as(out)
+    return out
 
 
 @contextlib.contextmanager

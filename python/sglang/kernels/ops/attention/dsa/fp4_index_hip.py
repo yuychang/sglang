@@ -102,6 +102,7 @@ def _pack_q_fp4_head_gate_block(
     QP,
     QS,
     W,
+    Q_STRIDE: tl.constexpr,
     HEADS: tl.constexpr,
     GATE_STRIDE: tl.constexpr,
     GATE_SCALE: tl.constexpr,
@@ -112,7 +113,7 @@ def _pack_q_fp4_head_gate_block(
     # scale tile spans 64 heads and AITER reads the unused slots, which get 0
     h = g * HB + tl.arange(0, HB)
     values = tl.load(
-        Q + (t * HEADS + h)[:, None] * 128 + tl.arange(0, 128)[None, :],
+        Q + t * Q_STRIDE + h[:, None] * 128 + tl.arange(0, 128)[None, :],
     ).to(tl.float32)
     packed, exp = _pack_fp4_groups(values, HB)
     tl.store(
@@ -176,6 +177,7 @@ def _q_fp4_head_gate_kernel(
     GATE_SCALE: tl.constexpr,
     SOFTMAX_SCALE: tl.constexpr,
     HB: tl.constexpr,
+    Q_STRIDE: tl.constexpr = 0,
 ):
     _pack_q_fp4_head_gate_block(
         tl.program_id(0),
@@ -185,6 +187,7 @@ def _q_fp4_head_gate_kernel(
         QP,
         QS,
         W,
+        HEADS * 128 if Q_STRIDE == 0 else Q_STRIDE,
         HEADS,
         GATE_STRIDE,
         GATE_SCALE,
@@ -204,7 +207,12 @@ def indexer_q_fp4_head_gate(
     them but without a query scale (the kernels apply the group scales). The prefill kernel reads
     bf16 weights: pass softmax_scale 1 and apply it as its weight_scale."""
     assert query.is_cuda and query.dtype == torch.bfloat16
-    assert query.ndim == 3 and query.shape[-1] == HEAD_DIM and query.is_contiguous()
+    assert (
+        query.ndim == 3
+        and query.shape[-1] == HEAD_DIM
+        and query.stride(1) == HEAD_DIM
+        and query.stride(2) == 1
+    )
     tokens, heads, _ = query.shape
     assert heads % 16 == 0 and heads <= 64, (
         f"{heads} heads: AITER takes 16-head groups up to 64"
@@ -228,6 +236,7 @@ def indexer_q_fp4_head_gate(
             heads**-0.5,
             softmax_scale,
             hb,
+            Q_STRIDE=query.stride(0),
         )
     return Fp4IndexQuery(payload, scale), weights
 
@@ -286,6 +295,7 @@ def _fp4_k_norm_store_and_q_head_gate_kernel(
     K_STRIDE: tl.constexpr,
     LOC_STRIDE,
     KN_EPS,
+    Q_STRIDE: tl.constexpr,
     HEADS: tl.constexpr,
     GATE_STRIDE: tl.constexpr,
     GATE_SCALE: tl.constexpr,
@@ -377,6 +387,7 @@ def _fp4_k_norm_store_and_q_head_gate_kernel(
         QP,
         QS,
         W,
+        Q_STRIDE,
         HEADS,
         GATE_STRIDE,
         GATE_SCALE,
@@ -437,7 +448,8 @@ def front_operands_covered(
         and k_payload.shape[1:] == (PAYLOAD_PAGE_BYTES,)
         and k_scale.shape[1:] == (SCALE_PAGE_BYTES,)
         and query.shape[-1] == HEAD_DIM
-        and query.is_contiguous()
+        and query.stride(1) == HEAD_DIM
+        and query.stride(2) == 1
         and gate.shape == query.shape[:2]
         and gate.stride(-1) == 1
     )
@@ -579,6 +591,7 @@ def indexer_fp4_front_prenorm(
             key.stride(0),
             loc.stride(0),
             float(norm_eps),
+            query.stride(0),
             heads,
             gate.stride(0),
             heads**-0.5,

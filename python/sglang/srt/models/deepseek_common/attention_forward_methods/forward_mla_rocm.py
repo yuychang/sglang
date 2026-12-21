@@ -917,7 +917,26 @@ class DeepseekMLARocmForwardMixin:
             else:
                 k_nope_2d = k_nope
                 k_nope = k_nope.unsqueeze(1)
-                if q_replicate_active:
+                run_indexer = q_lora is not None and self.should_run_indexer(
+                    prev_topk_indices
+                )
+                merged_q_wq = (
+                    self._get_dcp_q_b_wq_b_weight(q, hidden_states, forward_batch)
+                    if q_replicate_active and run_indexer
+                    else None
+                )
+                if merged_q_wq is not None:
+                    merged_out = a16w16_linear(q, merged_q_wq)
+                    n_qb = self.q_b_proj_qrep_weight.shape[0]
+                    q = merged_out[:, :n_qb].unflatten(
+                        -1,
+                        (
+                            self.num_local_heads * self.dcp_size,
+                            self.qk_head_dim,
+                        ),
+                    )
+                    self.indexer.rocm_nope_prologue.front_query = merged_out[:, n_qb:]
+                elif q_replicate_active:
                     q = a16w16_linear(q, self.q_b_proj_qrep_weight).view(
                         -1,
                         self.num_local_heads * self.dcp_size,
@@ -928,7 +947,7 @@ class DeepseekMLARocmForwardMixin:
                 pack_q8_for_asm = self._pack_q8_for_asm(q_replicate_active, q)
 
                 if q_lora is not None:
-                    if self.should_run_indexer(prev_topk_indices):
+                    if run_indexer:
                         mla_rows = _indexer_front_mla_rows(
                             self,
                             forward_batch,
@@ -936,14 +955,18 @@ class DeepseekMLARocmForwardMixin:
                             latent_cache,
                             pack_q8_for_asm,
                         )
-                        topk_indices = self.indexer(
-                            x=hidden_states,
-                            q_lora=q_lora,
-                            positions=positions,
-                            forward_batch=forward_batch,
-                            layer_id=self.layer_id,
-                            **({} if mla_rows is None else {"mla_rows": mla_rows}),
-                        )
+                        try:
+                            topk_indices = self.indexer(
+                                x=hidden_states,
+                                q_lora=q_lora,
+                                positions=positions,
+                                forward_batch=forward_batch,
+                                layer_id=self.layer_id,
+                                **({} if mla_rows is None else {"mla_rows": mla_rows}),
+                            )
+                        finally:
+                            if merged_q_wq is not None:
+                                self.indexer.rocm_nope_prologue.front_query = None
                     else:
                         topk_indices = maybe_capture_indexer_topk(
                             self.layer_id, prev_topk_indices
@@ -986,11 +1009,27 @@ class DeepseekMLARocmForwardMixin:
             q_nope_out = q_nope.new_empty(
                 q_nope.shape[0], q_nope.shape[1], self.kv_lora_rank
             )
-            torch.bmm(
-                q_nope.transpose(0, 1),
-                self.w_kc_qrep,
-                out=q_nope_out.transpose(0, 1),
-            )
+            w_kc_tiled = self._get_dcp_bmm96_weight("_w_kc_qrep_tiled", self.w_kc_qrep)
+            if w_kc_tiled is not None:
+                from sglang.kernels.ops.gemm.dsa_bmm96_hip import (
+                    can_use_bmm96,
+                    dsa_bmm96_wkc,
+                )
+
+                if can_use_bmm96(q_nope, w_kc_tiled, k_dim=128):
+                    dsa_bmm96_wkc(q_nope, w_kc_tiled, q_nope_out)
+                else:
+                    torch.bmm(
+                        q_nope.transpose(0, 1),
+                        self.w_kc_qrep,
+                        out=q_nope_out.transpose(0, 1),
+                    )
+            else:
+                torch.bmm(
+                    q_nope.transpose(0, 1),
+                    self.w_kc_qrep,
+                    out=q_nope_out.transpose(0, 1),
+                )
         elif q_replicate_active:
             q_nope_out = (
                 torch.bmm(q_nope.transpose(0, 1), self.w_kc_qrep)
@@ -1374,12 +1413,14 @@ class DeepseekMLARocmForwardMixin:
                     # Project-before-merge: the LSE merge is linear in the
                     # partial output, so V-project every group head first and
                     # exchange v_head_dim instead of kv_lora_rank per head.
+                    output_gate = self._consume_dcp_fused_output_gate()
                     attn_bmm_output = dcp_a2a_lse_reduce_or_fallback_hip(
                         self._dcp_project_partials(attn_output),
                         lse.contiguous(),
                         get_parallel().dcp_group,
                         is_lse_base_on_e=is_lse_base_on_e,
                         comm_backend=dcp_comm_backend,
+                        output_gate=output_gate,
                     ).flatten(1, 2)
                     output, _ = self.o_proj(attn_bmm_output)
                     if self.next_skip_topk is None:
@@ -1513,12 +1554,103 @@ class DeepseekMLARocmForwardMixin:
             and self.q_b_proj_qrep_weight is not None
         )
 
+    def _consume_dcp_fused_output_gate(
+        self: DeepseekV2AttentionMLA,
+    ) -> Optional[torch.Tensor]:
+        return None
+
+    def _get_dcp_q_b_wq_b_weight(
+        self: DeepseekV2AttentionMLA,
+        q_lora: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> Optional[torch.Tensor]:
+        if (
+            not _use_aiter_gfx95
+            or q_lora.ndim != 2
+            or not (0 < q_lora.shape[0] <= 96)
+            or q_lora.dtype != torch.bfloat16
+            or self.indexer is None
+            or self.indexer.rocm_nope_prologue is None
+            or not self.indexer.fp4_index_k
+            or self.indexer.use_gfx950_fused_indexer
+            or self.indexer.__dict__.get("_mono_pre") is not None
+            or not self.indexer.rocm_nope_prologue.applies(
+                hidden_states,
+                forward_batch,
+                in_graph_split_op=False,
+                weights_proj_lora=False,
+            )
+            or is_in_tc_piecewise_cuda_graph()
+        ):
+            return None
+        cached = self.__dict__.get("_q_b_qrep_wq_b_merged")
+        if cached is not None:
+            return None if cached is False else cached
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        from sglang.srt.layers.quantization.unquant_hip import a16w16_is_tuned
+        from sglang.srt.lora.layers import BaseLayerWithLoRA
+
+        wq_b = self.indexer.wq_b
+        qrep = self.q_b_proj_qrep_weight
+        if (
+            qrep is None
+            or isinstance(wq_b, BaseLayerWithLoRA)
+            or isinstance(self.q_b_proj, BaseLayerWithLoRA)
+            or wq_b.bias is not None
+            or qrep.dtype != torch.bfloat16
+            or wq_b.weight.dtype != torch.bfloat16
+            or qrep.shape[1] != wq_b.weight.shape[1]
+            or not a16w16_is_tuned(
+                q_lora.shape[0], qrep.shape[0] + wq_b.weight.shape[0], qrep.shape[1], False
+            )
+        ):
+            self.__dict__["_q_b_qrep_wq_b_merged"] = False
+            return None
+        merged = torch.cat([qrep, wq_b.weight.data], dim=0).contiguous()
+        self.__dict__["_q_b_qrep_wq_b_merged"] = merged
+        return merged
+
+    def _get_dcp_bmm96_weight(
+        self: DeepseekV2AttentionMLA, attr: str, w_hkn: Optional[torch.Tensor]
+    ) -> Optional[torch.Tensor]:
+        if not _use_aiter_gfx95 or w_hkn is None:
+            return None
+        cached = self.__dict__.get(attr)
+        if cached is not None:
+            return None if cached is False else cached
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        from sglang.kernels.ops.gemm.dsa_bmm96_hip import (
+            preload_dsa_bmm96_hip,
+            tile_bmm96_weight,
+        )
+
+        tiled = tile_bmm96_weight(w_hkn)
+        if tiled is None:
+            self.__dict__[attr] = False
+            return None
+        preload_dsa_bmm96_hip()
+        self.__dict__[attr] = tiled
+        return tiled
+
     def _dcp_project_partials(
         self: DeepseekV2AttentionMLA, attn_output: torch.Tensor
     ) -> torch.Tensor:
         projected = attn_output.new_empty(
             attn_output.shape[0], attn_output.shape[1], self.v_head_dim
         )
+        w_vc_tiled = self._get_dcp_bmm96_weight("_w_vc_qrep_tiled", self.w_vc_qrep)
+        if w_vc_tiled is not None:
+            from sglang.kernels.ops.gemm.dsa_bmm96_hip import (
+                can_use_bmm96,
+                dsa_bmm96_wvc,
+            )
+
+            if can_use_bmm96(attn_output, w_vc_tiled, k_dim=512):
+                dsa_bmm96_wvc(attn_output, w_vc_tiled, projected)
+                return projected
         torch.bmm(
             attn_output.transpose(0, 1), self.w_vc_qrep, out=projected.transpose(0, 1)
         )
