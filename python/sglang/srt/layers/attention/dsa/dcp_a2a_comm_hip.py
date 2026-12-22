@@ -23,6 +23,11 @@ from sglang.kernels.ops.communication.dcp_a2a_hip import (
     dcp_a2a_lse_reduce_hip,
     preflight_dcp_a2a_hip,
 )
+from sglang.kernels.ops.communication.dcp_vproj_a2a_hip import (
+    DcpVprojComm,
+    create_dcp_vproj_comm,
+)
+from sglang.srt.environ import envs
 from sglang.srt.layers.dcp import dcp_a2a_lse_reduce
 from sglang.srt.utils import is_gfx95_supported, is_hip
 
@@ -367,6 +372,28 @@ def _local_preflight(device: torch.device) -> bool:
         return False
 
 
+def _init_vproj_comm(
+    cp_group: GroupCoordinator, device: torch.device, comm: DcpLLComm
+) -> Optional[DcpVprojComm]:
+    """The fused V projection and exchange's inboxes (collective), or None on every rank."""
+    wanted: list[bool] = [False] * cp_group.world_size
+    dist.all_gather_object(
+        wanted,
+        comm.a2a_enabled and envs.SGLANG_ROCM_DCP_FUSED_TAIL.get(),
+        group=cp_group.cpu_group,
+    )
+    if not all(wanted):
+        return None
+    vproj: Optional[DcpVprojComm] = None
+    try:
+        vproj = create_dcp_vproj_comm(cp_group.cpu_group, device)
+    except Exception as exc:
+        logger.warning("DCP fused V projection init failed: %s", exc)
+    ready: list[bool] = [False] * cp_group.world_size
+    dist.all_gather_object(ready, vproj is not None, group=cp_group.cpu_group)
+    return vproj if all(ready) else None
+
+
 def init_dcp_ll_comm_hip(
     cp_group: GroupCoordinator, device: torch.device
 ) -> Optional[DcpLLComm]:
@@ -492,6 +519,7 @@ def init_dcp_ll_comm_hip(
         a2a_stream=pinned_stream if a2a_enabled else None,
         a2a_validated_streams=validated_streams if a2a_enabled else frozenset(),
     )
+    comm = comm._replace(vproj=_init_vproj_comm(cp_group, device, comm))
     # Record active ownership BEFORE releasing pending ownership so ownership is never dropped.
     state.by_dev[dev_idx] = _OwnedDcpComm(cid, comm, alloc)
     state.order.append(dev_idx)

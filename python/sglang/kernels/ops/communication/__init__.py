@@ -19,6 +19,11 @@ register_op(
     module="dcp_a2a_hip",
 )
 register_op(
+    "communication.dcp_vproj_a2a_hip",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+)
+register_op(
     "communication.dcp_topk_gather_hip",
     KernelBackend.JIT,
     spec.HIP_ONLY,
