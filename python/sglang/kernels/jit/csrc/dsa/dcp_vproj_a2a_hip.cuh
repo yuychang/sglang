@@ -27,8 +27,6 @@ namespace dcp_vproj_a2a_hip {
 using dcp_a2a_hip::float_to_bf16_rne;
 using dcp_a2a_hip::kWave;
 using dcp_a2a_hip::kWorld;
-using dcp_a2a_hip::pack_bf16x8;
-using dcp_a2a_hip::unpack_bf16x8;
 
 using bf16x8 = __bf16 __attribute__((ext_vector_type(8)));
 using fp32x4 = float __attribute__((ext_vector_type(4)));
@@ -47,7 +45,9 @@ inline constexpr int kMaxRows = 32;
 inline constexpr int kDataVecs = kDim / 8;                // uint4 a row of one head
 inline constexpr int kLines = 4;                          // flagged lines a row of one column tile, 4 bf16 each
 
-static_assert(kThreads == 1024 && kColTiles * kLines == 2 * kDataVecs);
+inline constexpr int kRowLines = kColTiles * kLines;       // a row of one head
+
+static_assert(kThreads == 1024 && kRowLines * 4 == kDim && kRowLines <= kWave);
 
 // A rank's inbox, a half for each launch parity: a rank one launch ahead writes the other half, and it
 // cannot be two ahead because its own launch waits for every rank.
@@ -77,8 +77,8 @@ struct Params {
 
 #ifdef DCP_VPROJ_A2A_STAMPS
 inline constexpr int kStamps = 6;
-// after the stamps: a count, then {head, row, lane, step, seen lo.y, lo.w, hi.y, hi.w, LSE flag, wanted flag} records
-inline constexpr int kMissWords = 10;
+// after the stamps: a count, then {head, row, lane, step, seen flags y, w, wanted flag} records
+inline constexpr int kMissWords = 7;
 inline constexpr int kMaxMisses = 64;
 #endif
 
@@ -89,12 +89,12 @@ SGL_DEVICE void stamp([[maybe_unused]] const Params& p, [[maybe_unused]] int i) 
 #endif
 }
 
-// The next two functions are dcp_a2a_lse_kernel's arithmetic, operation for operation.
-//
-// Weights of the kWorld partials, exp(lse - max) over their sum. Lane r < kWorld brings rank r's
-// sanitized LSE, the other lanes -inf; every lane gets every weight.
+// The next three functions are dcp_a2a_lse_kernel's arithmetic, operation for operation, on four elements.
+
+// Weights of the partials, exp(lse - max) over their sum, for ranks rank, rank + 1, ... (mod kWorld). Lane
+// r < kWorld brings rank r's sanitized LSE, the other lanes -inf; every lane gets every weight.
 template <bool kIsBaseE>
-SGL_DEVICE void lse_weights(float lse_lane, float weights[kWorld]) {
+SGL_DEVICE void lse_weights(float lse_lane, int rank, float weights[kWorld]) {
   float lse_max = lse_lane;
   lse_max = fmaxf(lse_max, __shfl_xor(lse_max, 1, kWave));
   lse_max = fmaxf(lse_max, __shfl_xor(lse_max, 2, kWave));
@@ -103,7 +103,6 @@ SGL_DEVICE void lse_weights(float lse_lane, float weights[kWorld]) {
   if (lse_max == -INFINITY) {
     lse_max = 0.0f;
   }
-
   const int lane = threadIdx.x % kWave;
   float w_lane = 0.0f;
   if (lane < kWorld && isfinite(lse_lane)) {
@@ -113,79 +112,93 @@ SGL_DEVICE void lse_weights(float lse_lane, float weights[kWorld]) {
   float weight_sum = 0.0f;
 #pragma unroll
   for (int r = 0; r < kWorld; ++r) {
-    const float wr = __shfl(w_lane, r, kWave);
-    weights[r] = wr;
-    weight_sum += wr;
+    weight_sum += __shfl(w_lane, r, kWave);  // rank order: the sum's rounding depends on it
   }
   const float inv_denom = 1.0f / fmaxf(weight_sum, 1.0f);
 #pragma unroll
-  for (int r = 0; r < kWorld; ++r) {
-    weights[r] *= inv_denom;
+  for (int step = 0; step < kWorld; ++step) {
+    weights[step] = __shfl(w_lane, (rank + step) & (kWorld - 1), kWave) * inv_denom;
   }
 }
 
-// bf16(sigmoid) of eight gate elements.
-SGL_DEVICE void gate_sigmoid(uint4 gate, float sv[8]) {
-  float gvals[8];
-  unpack_bf16x8(gate, gvals);
+SGL_DEVICE void unpack_bf16x4(uint32_t w0, uint32_t w1, float out[4]) {
+  out[0] = __uint_as_float(w0 << 16);
+  out[1] = __uint_as_float(w0 & 0xFFFF0000u);
+  out[2] = __uint_as_float(w1 << 16);
+  out[3] = __uint_as_float(w1 & 0xFFFF0000u);
+}
+
+// bf16(sigmoid) of four gate elements.
+SGL_DEVICE void gate_sigmoid(uint2 gate, float sv[4]) {
+  float gvals[4];
+  unpack_bf16x4(gate.x, gate.y, gvals);
 #pragma unroll
-  for (int k = 0; k < 8; ++k) {
+  for (int k = 0; k < 4; ++k) {
     const float sig = 1.0f / (1.0f + expf(-gvals[k]));
     sv[k] = __uint_as_float(static_cast<uint32_t>(float_to_bf16_rne(sig)) << 16);
   }
 }
 
-// Weighted sum of eight elements over the ranks in the order rank, rank + 1, ... (mod kWorld), times
-// gate_sigmoid's sv. A zero weight skips its partial, so a rank with no key may hold NaN.
+// Weighted sum of the ranks' lines in lse_weights' order, times gate_sigmoid's sv. A zero weight skips its
+// partial, so a rank with no key may hold NaN; the skip is a select, which keeps acc's bits and needs no branch.
 template <bool kHasGate>
-SGL_DEVICE uint4 combine_partials(
-    uint4 self_val, const uint4 rem[kWorld - 1], const float weights[kWorld], int rank, const float sv[8]) {
-  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-  {
-    const float wr = weights[rank];
-    if (wr != 0.0f) {
-      float vals[8];
-      unpack_bf16x8(self_val, vals);
+SGL_DEVICE uint2 combine_partials(const uint4 lines[kWorld], const float weights[kWorld], const float sv[4]) {
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-      for (int k = 0; k < 8; ++k) {
-        acc[k] = fmaf(vals[k], wr, acc[k]);
-      }
+  for (int step = 0; step < kWorld; ++step) {
+    float vals[4];
+    unpack_bf16x4(lines[step].x, lines[step].z, vals);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float next = fmaf(vals[k], weights[step], acc[k]);
+      acc[k] = weights[step] != 0.0f ? next : acc[k];
     }
   }
+  uint32_t half_word[4];
 #pragma unroll
-  for (int step = 1; step < kWorld; ++step) {
-    const int r = (rank + step) & (kWorld - 1);
-    const float wr = weights[r];
-    if (wr != 0.0f) {
-      float vals[8];
-      unpack_bf16x8(rem[step - 1], vals);
-#pragma unroll
-      for (int k = 0; k < 8; ++k) {
-        acc[k] = fmaf(vals[k], wr, acc[k]);
-      }
+  for (int k = 0; k < 4; ++k) {
+    if constexpr (kHasGate) {
+      acc[k] = __uint_as_float(static_cast<uint32_t>(float_to_bf16_rne(acc[k])) << 16) * sv[k];
     }
+    half_word[k] = float_to_bf16_rne(acc[k]);
   }
-  if constexpr (kHasGate) {
-#pragma unroll
-    for (int k = 0; k < 8; ++k) {
-      const float xv = __uint_as_float(static_cast<uint32_t>(float_to_bf16_rne(acc[k])) << 16);
-      acc[k] = xv * sv[k];
-    }
-  }
-  return pack_bf16x8(acc);
+  return make_uint2(half_word[0] | (half_word[1] << 16), half_word[2] | (half_word[3] << 16));
 }
 
-// An ll_hip.cuh line stored at system scope. ll_store's nontemporal store is only used there for lines to
-// other ranks; a block also sends its own rank lines that a block on another die polls while this one runs.
+// ll_hip.cuh's lines, stored and polled at system scope. Its own nontemporal accesses carry no scope, so a poll
+// may keep hitting an old copy of the line in the compute unit's L1 (seen when the unit had also stored the line).
 SGL_DEVICE void push_line(uint4* dst, uint32_t d0, uint32_t d1, uint32_t flag) {
-#ifdef DCP_VPROJ_A2A_NT_STORE
-  k3_ll::ll_store(dst, d0, d1, flag);
-#else
   const k3_ll::llx_v4u v = {d0, flag, d1, flag};
   // s_nop: the compiler does not see that the store still reads v
   asm volatile("global_store_dwordx4 %0, %1, off sc0 sc1\n\ts_nop 1" : : "v"(dst), "v"(v) : "memory");
-#endif
 }
+
+// One poll of kWorld lines and an LSE line. One asm statement: the wait must come before any use or copy of the
+// results, and the compiler does not track an asm's loads.
+SGL_DEVICE void poll_lines(const uint4* const src[kWorld], const uint4* lse_src, uint4 lines[kWorld], uint4& lse_line) {
+  k3_ll::llx_v4u v[kWorld], l;
+  asm volatile(
+      "global_load_dwordx4 %0, %9, off sc0 sc1\n\t"
+      "global_load_dwordx4 %1, %10, off sc0 sc1\n\t"
+      "global_load_dwordx4 %2, %11, off sc0 sc1\n\t"
+      "global_load_dwordx4 %3, %12, off sc0 sc1\n\t"
+      "global_load_dwordx4 %4, %13, off sc0 sc1\n\t"
+      "global_load_dwordx4 %5, %14, off sc0 sc1\n\t"
+      "global_load_dwordx4 %6, %15, off sc0 sc1\n\t"
+      "global_load_dwordx4 %7, %16, off sc0 sc1\n\t"
+      "global_load_dwordx4 %8, %17, off sc0 sc1\n\t"
+      "s_waitcnt vmcnt(0)"
+      : "=&v"(v[0]), "=&v"(v[1]), "=&v"(v[2]), "=&v"(v[3]), "=&v"(v[4]), "=&v"(v[5]), "=&v"(v[6]), "=&v"(v[7]), "=&v"(l)
+      : "v"(src[0]), "v"(src[1]), "v"(src[2]), "v"(src[3]), "v"(src[4]), "v"(src[5]), "v"(src[6]), "v"(src[7]),
+        "v"(lse_src)
+      : "memory");
+#pragma unroll
+  for (int i = 0; i < kWorld; ++i) {
+    lines[i] = make_uint4(v[i][0], v[i][1], v[i][2], v[i][3]);
+  }
+  lse_line = make_uint4(l[0], l[1], l[2], l[3]);
+}
+static_assert(kWorld == 8);
 
 template <int kMTiles>
 struct Lds {
@@ -267,20 +280,19 @@ SGL_DEVICE void project_and_push(const Params& p, int h, int half, uint32_t flag
 
 #ifdef DCP_VPROJ_A2A_STAMPS
 SGL_DEVICE void record_misses(
-    const Params& p, int hl, int row, uint32_t flag, const uint4 lo[kWorld], const uint4 hi[kWorld], uint4 lse_line) {
+    const Params& p, int hl, int row, uint32_t flag, const uint4 lines[kWorld], uint4 lse_line) {
   uint64_t* log = p.stamps + kBlocks * kStamps;
-  const auto put = [&](int step, uint4 a, uint4 b) {
+  const auto put = [&](int step, uint4 a) {
     const uint64_t at = atomicAdd(reinterpret_cast<unsigned long long*>(log), 1ULL);
     if (at >= static_cast<uint64_t>(kMaxMisses)) return;
     uint64_t* w = log + 1 + at * kMissWords;
-    w[0] = hl, w[1] = row, w[2] = threadIdx.x % kWave, w[3] = step;
-    w[4] = a.y, w[5] = a.w, w[6] = b.y, w[7] = b.w, w[8] = lse_line.y, w[9] = flag;
+    w[0] = hl, w[1] = row, w[2] = threadIdx.x % kWave, w[3] = step, w[4] = a.y, w[5] = a.w, w[6] = flag;
   };
 #pragma unroll
   for (int step = 0; step < kWorld; ++step) {
-    if (!k3_ll::ll_ready(lo[step], hi[step], flag)) put(step, lo[step], hi[step]);
+    if (lines[step].y != flag || lines[step].w != flag) put(step, lines[step]);
   }
-  if (lse_line.y != flag || lse_line.w != flag) put(-1, lse_line, lse_line);
+  if (lse_line.y != flag || lse_line.w != flag) put(-1, lse_line);
 }
 #endif
 
@@ -291,42 +303,45 @@ SGL_DEVICE void combine_head(const Params& p, int hl, int row0, uint32_t flag) {
   const int wave = threadIdx.x / kWave;
   const int row = row0 + wave;
   if (wave >= kRows || row >= p.m) return;
-  float sv[8];
+  // a lane a line: elements 4 lane .. 4 lane + 3 of the head
+  const int64_t col = static_cast<int64_t>(hl) * kRowLines + lane;
+  float sv[4];
   if constexpr (kHasGate) {
     // read and evaluated here, while the lines are on their way
-    if (lane < kDataVecs) gate_sigmoid(p.gate[row * p.gate_row_vecs + hl * kDataVecs + lane], sv);
+    if (lane < kRowLines) gate_sigmoid(reinterpret_cast<const uint2*>(p.gate + row * p.gate_row_vecs)[col], sv);
   }
   const int parity = static_cast<int>(flag & 1u);
   const Inbox& box = *p.inbox[p.rank];
 
-  // Lane l < kDataVecs takes elements 8 l .. 8 l + 7 of every rank, lane r < kWorld rank r's LSE. The ranks
-  // are taken in combine_partials' order: indexing by the rank itself would move the lines to scratch.
-  uint4 lo[kWorld], hi[kWorld];
+  // The ranks are taken in combine_partials' order: indexing by the rank itself would move the lines to
+  // scratch. Lane r < kWorld also takes rank r's LSE (every polling lane reads one, so that a poll is one batch).
+  uint4 lines[kWorld];
   uint4 lse_line = make_uint4(0u, flag, 0u, flag);
 #ifdef DCP_VPROJ_A2A_STAMPS
-  constexpr uint64_t kWaitTimeoutTicks = 200000000ULL;
+  constexpr uint64_t kWaitTimeoutTicks = 50000000ULL;
 #else
   // 100 MHz gfx950 wall clock: a peer that never arrives traps after 60 s instead of hanging
   constexpr uint64_t kWaitTimeoutTicks = 6000000000ULL;
 #endif
   const uint64_t t0 = __builtin_amdgcn_s_memrealtime();
-  bool ready = lane >= kDataVecs;
+  const uint4* src[kWorld];
+#pragma unroll
+  for (int step = 0; step < kWorld; ++step) {
+    src[step] = &box.data[parity][hl][(p.rank + step) & (kWorld - 1)][lane / kLines][row][lane % kLines];
+  }
+  const uint4* lse_src = &box.lse[parity][hl][lane % kWorld][row];
+  bool ready = lane >= kRowLines;
   while (!ready) {
+    poll_lines(src, lse_src, lines, lse_line);
+    uint32_t stale = (lse_line.y ^ flag) | (lse_line.w ^ flag);
 #pragma unroll
     for (int step = 0; step < kWorld; ++step) {
-      const uint4* line = box.data[parity][hl][(p.rank + step) & (kWorld - 1)][lane >> 1][row] + (lane & 1) * 2;
-      lo[step] = k3_ll::ll_load(line);
-      hi[step] = k3_ll::ll_load(line + 1);
+      stale |= (lines[step].y ^ flag) | (lines[step].w ^ flag);
     }
-    if (lane < kWorld) lse_line = k3_ll::ll_load(&box.lse[parity][hl][lane][row]);
-    ready = lse_line.y == flag && lse_line.w == flag;
-#pragma unroll
-    for (int step = 0; step < kWorld; ++step) {
-      ready = ready && k3_ll::ll_ready(lo[step], hi[step], flag);
-    }
+    ready = stale == 0u;
     if (!ready && (__builtin_amdgcn_s_memrealtime() - t0) > kWaitTimeoutTicks) {
 #ifdef DCP_VPROJ_A2A_STAMPS
-      record_misses(p, hl, row, flag, lo, hi, lse_line);
+      record_misses(p, hl, row, flag, lines, lse_line);
       break;
 #else
       __builtin_trap();
@@ -336,18 +351,11 @@ SGL_DEVICE void combine_head(const Params& p, int hl, int row0, uint32_t flag) {
   stamp(p, 3);
 
   float weights[kWorld];
-  const float lse_lane =
-      lane < kWorld ? dcp_a2a_hip::sanitize_lse(__uint_as_float(lse_line.x)) : -INFINITY;
-  lse_weights<kIsBaseE>(lse_lane, weights);
-  if (lane < kDataVecs) {
-    const uint4 self_val = k3_ll::ll_payload(lo[0], hi[0]);
-    uint4 rem[kWorld - 1];
-#pragma unroll
-    for (int step = 1; step < kWorld; ++step) {
-      rem[step - 1] = k3_ll::ll_payload(lo[step], hi[step]);
-    }
-    p.out[(static_cast<int64_t>(row) * kLocalHeads + hl) * kDataVecs + lane] =
-        combine_partials<kHasGate>(self_val, rem, weights, p.rank, sv);
+  const float lse_lane = lane < kWorld ? dcp_a2a_hip::sanitize_lse(__uint_as_float(lse_line.x)) : -INFINITY;
+  lse_weights<kIsBaseE>(lse_lane, p.rank, weights);
+  if (lane < kRowLines) {
+    reinterpret_cast<uint2*>(p.out)[static_cast<int64_t>(row) * kLocalHeads * kRowLines + col] =
+        combine_partials<kHasGate>(lines, weights, sv);
   }
 }
 
@@ -365,7 +373,11 @@ __global__ __launch_bounds__(kThreads) void vproj_a2a_kernel(const Params p) {
   stamp(p, 2);
 
   // a few rows a block: polling is bound by the compute unit's address units
+#ifdef DCP_VPROJ_A2A_COMBINE_ROWS
+  constexpr int kCombineRows = DCP_VPROJ_A2A_COMBINE_ROWS;
+#else
   constexpr int kCombineRows = 4 * kMTiles;
+#endif
   constexpr int kCombineBlocks = kLocalHeads * (kMTiles * 16 / kCombineRows);
   static_assert(kCombineRows <= kWaves && kCombineBlocks <= dcp_a2a_hip::kBlocks);
   const int c = bid - (kBlocks - kCombineBlocks);
