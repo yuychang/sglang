@@ -392,6 +392,14 @@ SGL_DEVICE void emit_selected(Keys& keys, const Threshold& t, uint32_t nvalid, S
     pad(e);
 }
 
+// threadIdx.x, opaque: addresses built from it are not hoisted out of the row loop, where they would
+// outlive the local step's registers and spill.
+SGL_DEVICE int row_thread() {
+  int tid = threadIdx.x;
+  asm volatile("" : "+v"(tid));
+  return tid;
+}
+
 // The first n scores of a logits row, read from global memory once. Thread t owns indices
 // j * kThreads + t (slot j). Slots below full = n / kThreads are whole: every thread has a key there,
 // so walks over them need no per-thread test. The first kReg whole slots stay in registers (more
@@ -452,7 +460,7 @@ struct RowKeys {
   // registers' loads and waits stay in one block, and a row without a column never sees the column.
   template <bool kColumn>
   SGL_DEVICE void load_resident(uint32_t& l, uint32_t& h) {
-    const int tid = static_cast<int>(threadIdx.x);
+    const int tid = row_thread();
     float w[kLds];
     if (kColumn) column_loads<0>(w, tid);
     float v[kReg];
@@ -474,7 +482,7 @@ struct RowKeys {
   }
 
   SGL_DEVICE void load() {
-    const int tid = static_cast<int>(threadIdx.x);
+    const int tid = row_thread();
     const int last = n - 1;
     full = n / kThreads;
     uint32_t l = 0xFFFFFFFFu, h = 0u;
@@ -527,7 +535,7 @@ struct RowKeys {
   template <class F>
   SGL_DEVICE void for_each_slot(F&& f) {
     static_assert(kReg <= 32 && kLds <= 32, "a group's slots are the bits of one 32-bit word");
-    const int tid = static_cast<int>(threadIdx.x);
+    const int tid = row_thread();
     int full = this->full;
     asm volatile("" : "+r"(full));
     reg_slots<0>(f, full);
@@ -557,7 +565,7 @@ struct RowKeys {
 
   template <class F>
   SGL_DEVICE void for_each(F&& f) {
-    const int tid = static_cast<int>(threadIdx.x);
+    const int tid = row_thread();
     // The slot count is re-read as an opaque scalar per walk: tests on `full` itself are hoisted out of
     // the caller's pass loop as two dozen live masks, most of them spilled and re-read at each slot.
     int full = this->full;
@@ -638,7 +646,7 @@ struct LocalSmem {
 template <int kPer, class Fetch, class Store>
 SGL_DEVICE void select_local(const float* s, int n, LocalSmem<kPer>& lds, Fetch fetch, Store store) {
   using Keys = RowKeys<kPer>;
-  const int tid = threadIdx.x;
+  const int tid = row_thread();
   const int lane = tid & 63;
   const int wave = tid >> 6;
   Smem& sm = lds.sm;

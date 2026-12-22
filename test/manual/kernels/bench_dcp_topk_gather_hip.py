@@ -1,13 +1,14 @@
-"""DCP8 top-2048 exchange on eight gfx950 GPUs: AITER AG + global select + localize
-versus the fused gather. Compute-only excludes AG and is not the dispatch baseline.
+"""DCP8 top-2048 on eight gfx950 GPUs: local step + AITER AG + global select + localize versus
+the one launch. Compute-only excludes AG and is not the dispatch baseline.
 
     python test/manual/kernels/bench_dcp_topk_gather_hip.py [--rows 8,16,32] [--context 43520]
         [--score-step 0.000244]
 
 --score-step rounds the scores to multiples of it, so threshold ties send rows to full-row pulls.
 
-Cold L2: every layer zeroes a 512 MB buffer before its work, and a flush-only graph
-is subtracted, so small batches are not measured hot. Results do not depend on the flush.
+Cold L2: every layer reads a 1 GiB buffer before its work, and a flush-only graph is
+subtracted, so small batches are not measured hot. A flush that writes would leave the caches
+full of dirty lines, whose write-back the next kernel pays for. Results do not depend on it.
 """
 
 import argparse
@@ -23,7 +24,7 @@ PAGE = 64
 SPAN = PAGE * WORLD_SIZE
 LAYERS = 24
 REPLAYS = 300
-FLUSH_BYTES = 512 << 20
+FLUSH_BYTES = 1 << 30
 
 
 class _Group:
@@ -36,23 +37,26 @@ class _Group:
         pass
 
 
-def _candidates(rows: int, context: int, layer: int, score_step: float, device):
-    """Every rank's local candidates of one layer, built on this device from one seed."""
+def _layer(rows: int, context: int, layer: int, score_step: float, device, rank: int):
+    """One layer from one seed: global lengths, this rank's logits and lengths, and every
+    rank's local candidate scores as the all-gather returns them."""
     from sglang.kernels.ops.attention.dsa.dcp_topk_hip import dcp_local_candidates_hip
     from sglang.srt.layers.dcp.layout import get_dcp_lens
 
     gen = torch.Generator(device=device).manual_seed(1000 * rows + layer)
     lens = torch.full((rows,), context, dtype=torch.int32, device=device)
-    out = []
-    for rank in range(WORLD_SIZE):
-        local = get_dcp_lens(lens, WORLD_SIZE, rank)
+    gathered, own = [], None
+    for r in range(WORLD_SIZE):
+        local = get_dcp_lens(lens, WORLD_SIZE, r)
         logits = torch.randn(
             rows, int(local.max()) + 64, generator=gen, device=device
         ).float()
         if score_step > 0:
             logits = torch.round(logits / score_step) * score_step
-        out.append(dcp_local_candidates_hip(logits, local, WORLD_SIZE, rank))
-    return lens, out
+        gathered.append(dcp_local_candidates_hip(logits, local, WORLD_SIZE, r)[0])
+        if r == rank:
+            own = (logits, local.to(torch.int32))
+    return lens, own, torch.cat(gathered)
 
 
 def _time(graph, replays: int) -> float:
@@ -78,6 +82,7 @@ def _run(
     from sglang.kernels.ops.attention.dsa.dcp_topk_hip import (
         TOPK,
         dcp_global_slots_hip,
+        dcp_local_candidates_hip,
     )
     from sglang.kernels.ops.communication.dcp_topk_gather_hip import dcp_topk_gather_hip
     from sglang.srt.distributed.parallel_state import _aiter_capture_registered
@@ -104,24 +109,26 @@ def _run(
         # The top-k signal communicator's input pool is too small to stage the score rows.
         ag = CustomAllreduce(group.cpu_group, device, max_size=64 << 20)
         assert not ag.disabled
-        flush = torch.empty(FLUSH_BYTES, dtype=torch.uint8, device=device)
+        flush = torch.zeros(FLUSH_BYTES // 4, dtype=torch.float32, device=device)
         for rows in row_counts:
             table = torch.arange(
                 rows * (-(-context // SPAN)), dtype=torch.int32, device=device
             ).view(rows, -1)
             layers = [
-                _candidates(rows, context, i, score_step, device) for i in range(LAYERS)
+                _layer(rows, context, i, score_step, device, rank)
+                for i in range(LAYERS)
             ]
             lens = layers[0][0]
-            gathered = [torch.cat([s for s, _ in cand]) for _, cand in layers]
-            own = [cand[rank] for _, cand in layers]
 
-            assert ag.should_custom_ag(own[0][0])
+            assert ag.should_custom_ag(layers[0][2][:rows])
 
             def unfused(*, exchange=False, cold=False):
-                for g, (scores, positions) in zip(gathered, own):
+                for _, (logits, local), g in layers:
                     if cold:
-                        flush.zero_()
+                        flush.sum()
+                    scores, positions = dcp_local_candidates_hip(
+                        logits, local, WORLD_SIZE, rank
+                    )
                     if exchange:
                         if (
                             torch.cuda.is_current_stream_capturing()
@@ -149,20 +156,20 @@ def _run(
                 return out, out_len
 
             def fused(*, cold=False):
-                for scores, positions in own:
+                for _, (logits, local), _ in layers:
                     if cold:
-                        flush.zero_()
+                        flush.sum()
                     out = torch.empty((rows, TOPK), dtype=torch.int32, device=device)
                     out_len = torch.empty(rows, dtype=torch.int32, device=device)
                     dcp_topk_gather_hip(
-                        scores, positions, lens, table, out, out_len, SPAN, comm
+                        logits, local, lens, table, out, out_len, SPAN, comm
                     )
                 return out, out_len
 
             flush_graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(flush_graph):
-                for _ in own:
-                    flush.zero_()
+                for _ in layers:
+                    flush.sum()
             _time(flush_graph, 20)
 
             times = []
@@ -230,7 +237,7 @@ def main() -> None:
         " us per layer (rank 0 / worst rank)"
     )
     print(
-        f"{'rows':>5} {'global+localize':>18} {'with AITER AG':>18} {'gather (one launch)':>22}"
+        f"{'rows':>5} {'no exchange':>18} {'with AITER AG':>18} {'one launch':>18}"
         f" {'full-row pulls':>15}"
     )
     torch.multiprocessing.spawn(

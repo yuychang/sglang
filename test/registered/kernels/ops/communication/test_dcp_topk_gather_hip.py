@@ -1,6 +1,6 @@
-"""DCP8 top-2048 with the exchange inside the launch: bitwise equal, on every rank, to the
-all-gather, dcp_global_slots_hip and localize-compact it replaces, eagerly and under
-CUDA-graph replay."""
+"""DCP8 top-2048 with the local step and the exchange inside the launch: bitwise equal, on every
+rank, to dcp_local_candidates_hip, the all-gather, dcp_global_slots_hip and localize-compact,
+eagerly and under CUDA-graph replay."""
 
 import multiprocessing
 import socket
@@ -49,10 +49,16 @@ def _batches(gen: torch.Generator) -> list[tuple[list[int], str, Optional[bool]]
     edges = [0, 1, 1000, topk, topk + 1, 8 * topk, 8 * topk + 1, 8 * reg, 8 * 17500]
     random_lens = torch.randint(0, 300_000, (48,), generator=gen).tolist()
     long_lens = [8 * topk + 1, 8 * reg, 8 * 17500, 8 * 40000]
+    # local rows of two chunks (one block) and of three (chunk blocks), more chunks than CUs
+    chunk_edges = [16 * reg - 8, 16 * reg, 16 * reg + 1, 16 * reg + 8, 24 * reg]
+    chunk_lens = torch.randint(8 * reg, 8 * 6 * reg, (72,), generator=gen).tolist()
     return [
         # interleaved positions spread the winners over the ranks: the cut-ahead keys decide
         (edges, "distinct", False),  # one block per row
         (edges + [8 * 40000, 8 * 9 * reg], "distinct", False),  # chunks + merge
+        (chunk_edges, "distinct", False),
+        (chunk_edges, "ties", True),
+        (chunk_lens, "distinct", None),
         (random_lens, "ties", True),  # threshold ties are cut in thread order
         # one rank holds every winner, so its withheld keys reach the threshold
         (long_lens, "skewed", True),
@@ -147,18 +153,14 @@ def _reference(all_logits, lens, table, rank: int):
     return compact, own.sum(dim=1).to(torch.int32)
 
 
-def _fused(logits, local, lens, table, rank: int, comm):
-    from sglang.kernels.ops.attention.dsa.dcp_topk_hip import (
-        TOPK,
-        dcp_local_candidates_hip,
-    )
+def _fused(logits, local, lens, table, comm):
+    from sglang.kernels.ops.attention.dsa.dcp_topk_hip import TOPK
     from sglang.kernels.ops.communication.dcp_topk_gather_hip import dcp_topk_gather_hip
 
     rows = lens.shape[0]
-    scores, positions = dcp_local_candidates_hip(logits, local, WORLD_SIZE, rank)
     out = torch.empty((rows, TOPK), dtype=torch.int32, device=lens.device)
     out_len = torch.empty(rows, dtype=torch.int32, device=lens.device)
-    dcp_topk_gather_hip(scores, positions, lens, table, out, out_len, SPAN, comm)
+    dcp_topk_gather_hip(logits, local, lens, table, out, out_len, SPAN, comm)
     return out, out_len
 
 
@@ -207,19 +209,20 @@ def _run(rank: int, port: int) -> None:
                 .to(device)
             )
             cases = []
-            for _ in range(2):
-                scores = [_scores(n, kind, gen) for n in lengths]
+            # the second case reverses the lengths: a row changes its chunk count between launches
+            for row_lens in (lens, lens.flip(0)):
+                scores = [_scores(n, kind, gen) for n in row_lens.tolist()]
                 all_logits = [
-                    _rank_logits(scores, lens, r, device) for r in range(WORLD_SIZE)
+                    _rank_logits(scores, row_lens, r, device) for r in range(WORLD_SIZE)
                 ]
-                expected = _reference(all_logits, lens.to(device), table, rank)
-                cases.append((all_logits[rank], expected))
-            lens = lens.to(device)
+                row_lens = row_lens.to(device)
+                expected = _reference(all_logits, row_lens, table, rank)
+                cases.append((*all_logits[rank], row_lens, expected))
 
             # consecutive launches alternate the two halves of the IPC buffer
             pulled_before = int(comm.topk_state[-1])
-            for (logits, local), (want, want_len) in cases + cases[:1]:
-                out, out_len = _fused(logits, local, lens, table, rank, comm)
+            for logits, local, lens, (want, want_len) in cases + cases[:1]:
+                out, out_len = _fused(logits, local, lens, table, comm)
                 torch.cuda.synchronize()
                 assert torch.equal(out_len, want_len), f"rank {rank} rows {rows}"
                 assert torch.equal(out, want), f"rank {rank} rows {rows}"
@@ -233,13 +236,18 @@ def _run(rank: int, port: int) -> None:
                     f"rank {rank} {kind}: {pulled} full rows"
                 )
 
-            (logits, local), _ = cases[0]
-            static_logits = torch.zeros_like(logits)
+            static_logits, static_local, static_lens = (
+                torch.zeros_like(x) for x in cases[0][:3]
+            )
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                out, out_len = _fused(static_logits, local, lens, table, rank, comm)
-            for (logits, _), (want, want_len) in cases + cases:
+                out, out_len = _fused(
+                    static_logits, static_local, static_lens, table, comm
+                )
+            for logits, local, lens, (want, want_len) in cases + cases:
                 static_logits.copy_(logits)
+                static_local.copy_(local)
+                static_lens.copy_(lens)
                 graph.replay()
                 torch.cuda.synchronize()
                 assert torch.equal(out_len, want_len), f"rank {rank} rows {rows} graph"
@@ -377,11 +385,11 @@ def _run_cu_masked(rank: int, port: int, use_stream_mask: bool) -> None:
             run_stream = torch.cuda.ExternalStream(stream_ptr.value, device=device)
             with torch.cuda.stream(run_stream):
                 assert _gather_module().grid_size(probe_scores) == 1
-                out, out_len = _fused(logits, local, lens, table, rank, comm)
+                out, out_len = _fused(logits, local, lens, table, comm)
             run_stream.synchronize()
         else:
             assert _gather_module().grid_size(probe_scores) == 1
-            out, out_len = _fused(logits, local, lens, table, rank, comm)
+            out, out_len = _fused(logits, local, lens, table, comm)
             torch.cuda.synchronize()
         assert torch.equal(out_len, want_len), f"rank {rank} cu-masked len mismatch"
         assert torch.equal(out, want), f"rank {rank} cu-masked out mismatch"

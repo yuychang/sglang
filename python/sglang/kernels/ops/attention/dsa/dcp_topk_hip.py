@@ -25,7 +25,7 @@ TOPK = 2048
 _LOCAL_PER_THREAD = 16
 # A row needing fewer chunks stays in one block; a row of 3 or more is split into chunks
 # and merged.
-_LOCAL_MIN_CHUNKS = 3
+LOCAL_MIN_CHUNKS = 3
 
 
 @cache_once
@@ -85,7 +85,7 @@ def dcp_local_candidates_hip(
     rows = local_lens.shape[0]
     scores = torch.empty((rows, TOPK), dtype=torch.float32, device=logits.device)
     positions = torch.empty((rows, TOPK), dtype=torch.int32, device=logits.device)
-    max_chunks = _local_max_chunks(logits.shape[1])
+    max_chunks = local_max_chunks(logits.shape[1])
     if max_chunks > 1:
         chunk_scores = torch.empty(
             (rows, max_chunks, TOPK), dtype=torch.float32, device=logits.device
@@ -98,7 +98,7 @@ def dcp_local_candidates_hip(
             positions,
             chunk_scores,
             chunk_positions,
-            _LOCAL_MIN_CHUNKS,
+            LOCAL_MIN_CHUNKS,
             world,
             rank,
         )
@@ -110,9 +110,9 @@ def dcp_local_candidates_hip(
 
 
 # 1 selects the single-block kernel; the merge holds at most one block's registers of candidates.
-def _local_max_chunks(width: int) -> int:
+def local_max_chunks(width: int) -> int:
     chunks = triton.cdiv(width, _LOCAL_PER_THREAD * 1024)
-    if chunks < _LOCAL_MIN_CHUNKS:
+    if chunks < LOCAL_MIN_CHUNKS:
         return 1
     return min(chunks, _LOCAL_PER_THREAD * 1024 // TOPK)
 

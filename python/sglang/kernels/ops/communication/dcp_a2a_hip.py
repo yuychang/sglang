@@ -22,6 +22,8 @@ _A2A_DATA_BYTES: int = 2 * MAX_SLOTS * WORLD_SIZE * _VECS_PER_SLOT * 16
 # words (2048 fp32 scores, 512 cut keys, a 4-word header) after the a2a data, and one flag word
 # per row per rank after the a2a flags. 384 rows cover c48 DCP8 verify batches (48 x 6..8).
 TOPK_MAX_ROWS: int = 384
+# dcp_topk_gather_hip.cuh's kMaxChunks: chunks of one row at most
+_TOPK_MAX_CHUNKS: int = 8
 _TOPK_ROW_WORDS: int = 2048 + 512 + 4
 TOPK_DATA_OFFSET: int = _A2A_DATA_BYTES
 TOPK_DATA_BYTES: int = 2 * TOPK_MAX_ROWS * _TOPK_ROW_WORDS * 4
@@ -35,6 +37,8 @@ class DcpLLComm(NamedTuple):
     epochs: torch.Tensor
     # Per-row epochs, followed by the cumulative count of full-row pulls.
     topk_state: Optional[torch.Tensor] = None
+    # per row and chunk, the row epoch the chunk's candidates are ready for (rank-local)
+    topk_chunk_flags: Optional[torch.Tensor] = None
     # maximum rows supported by the top-k gather IPC region (grid capped to CU count)
     topk_max_rows: int = 0
     # collectively agreed at init: every rank has unmasked HSA_CU_MASK and >= NUM_BLOCKS stream CUs
@@ -76,6 +80,9 @@ def create_dcp_ll_comm(
         data_ptrs = torch.tensor(data_ptrs_list, dtype=torch.int64, device="cpu")
         epochs = torch.zeros(NUM_BLOCKS, dtype=torch.int32, device=device)
         topk_state = torch.zeros(TOPK_MAX_ROWS + 1, dtype=torch.int32, device=device)
+        topk_chunk_flags = torch.zeros(
+            TOPK_MAX_ROWS * _TOPK_MAX_CHUNKS, dtype=torch.int32, device=device
+        )
         # Pre-compile JIT module outside graph capture.
         _module()
         return DcpLLComm(
@@ -83,6 +90,7 @@ def create_dcp_ll_comm(
             data_ptrs=data_ptrs,
             epochs=epochs,
             topk_state=topk_state,
+            topk_chunk_flags=topk_chunk_flags,
             topk_max_rows=TOPK_MAX_ROWS,
         )
 

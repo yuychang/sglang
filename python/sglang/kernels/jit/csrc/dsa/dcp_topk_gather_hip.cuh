@@ -1,10 +1,16 @@
-// DCP8 sparse-attention top-2048 on AMD: exchange, global select and local compaction in one launch.
+// DCP8 sparse-attention top-2048 on AMD: local step, exchange, global select and local compaction in
+// one launch.
 //
-// After dcp_topk_hip.cuh's local step, one 1024-thread block per query row publishes the rank's
-// 2048 candidate scores in IPC memory, crosses one barrier with the 7 peers, selects the global
-// top-2048 as dcp_global_slots_kernel does, and writes the rank's own winners as local KV slots
-// compacted to the front (-1 after) with their count. It replaces the all-gather,
-// dcp_global_slots_kernel and the localize-compact launch.
+// One 1024-thread block per query row selects the rank's 2048 candidates from its logits as
+// dcp_topk_hip.cuh's local step does, publishes their scores in IPC memory, crosses one barrier with the
+// 7 peers, selects the global top-2048 as dcp_global_slots_kernel does, and writes the rank's own
+// winners as local KV slots compacted to the front (-1 after) with their count. It replaces
+// dcp_local_candidates_hip, the all-gather, dcp_global_slots_kernel and the localize-compact launch.
+//
+// Each thread keeps the two candidates it would have read back from the local step, so the candidate
+// order, the tie order and the slots are those of the separate launches. A row of several chunks has
+// them selected by other blocks first: every block runs its chunks, which wait for nothing, before it
+// waits for any, and all blocks are resident.
 //
 // Cut-ahead: next to the full row, a rank publishes the keys of its candidates above a cut edge
 // (at least kCutTarget, at most kCutCap of them) and a header {count, edge, min key, max key}.
@@ -57,6 +63,10 @@ inline constexpr int kFlagBase = 64 * kWorld;
 // 100 MHz gfx950 wall clock: a peer that never arrives traps after 60 s instead of hanging
 inline constexpr uint64_t kWaitTimeoutTicks = 6000000000ULL;
 
+// a row's chunks at most: the merge holds their candidates in one block's registers (16 a thread)
+inline constexpr int kLocalPer = 16;
+inline constexpr int kMaxChunks = kLocalPer * kThreads / kTopK;
+
 inline constexpr int kPeerThreads = kThreads / kWorld;
 static_assert(kPeerThreads * 4 == kCutCap && kRowWords % 4 == 0);
 // block_exclusive_scan3 packs per-block counts of the kWorld * kTopK full-row keys in 16 bits
@@ -77,8 +87,6 @@ inline constexpr int kHdrMin = 2;    // the rank's smallest candidate key (0xFFF
 inline constexpr int kHdrMax = 3;
 
 struct Params {
-  const float* __restrict__ scores;       // [rows, kTopK] this rank's local candidates
-  const int32_t* __restrict__ positions;  // [rows, kTopK] their global positions
   const int32_t* __restrict__ global_lens;
   const int32_t* __restrict__ page_table;
   int64_t page_table_stride;
@@ -91,6 +99,24 @@ struct Params {
   int32_t rows;
   int32_t rank;
   int32_t span;
+};
+
+// The local step's inputs and the scratch of rows of several chunks, as dcp_local_chunk_kernel's.
+struct LocalParams {
+  const float* __restrict__ logits;
+  int64_t stride;
+  const int32_t* __restrict__ lens;  // [rows] this rank's lengths
+  float* __restrict__ chunk_scores;  // [rows, max_chunks, kTopK]
+  int32_t* __restrict__ chunk_positions;
+  uint32_t* __restrict__ chunk_flags;  // rank-local [kMaxRows][kMaxChunks]: the row epoch a chunk is ready for
+  int32_t min_chunks;
+  int32_t max_chunks;
+};
+
+// The candidates e = j * kThreads + tid of this rank's row that thread tid holds from the local step on.
+struct OwnCandidates {
+  float score[kPerRank];
+  int32_t position[kPerRank];
 };
 
 SGL_DEVICE uint32_t next_flag(int32_t epoch) {
@@ -163,12 +189,11 @@ struct CutKeys {
 };
 
 // Publishes the row's full scores, its keys ahead of the cut and the header in this rank's half.
-SGL_DEVICE void
-publish_row(const Params& p, const OwnKeys& own_keys, int n_own, const float* own, uint32_t* pub, Smem& sm) {
-  const int tid = threadIdx.x;
+SGL_DEVICE void publish_row(const OwnKeys& own_keys, int n_own, const OwnCandidates& own, uint32_t* pub, Smem& sm) {
+  const int tid = row_thread();
 #pragma unroll
   for (int i = 0; i < kPerRank; ++i)
-    pub[i * kThreads + tid] = __float_as_uint(own[i * kThreads + tid]);
+    pub[i * kThreads + tid] = __float_as_uint(own.score[i]);
 
   OwnKeys keys = own_keys;
   const KeyRange r = reduce_key_range(keys, sm);
@@ -246,10 +271,10 @@ SGL_DEVICE void exchange_barrier(const Params& p, int row, uint32_t flag) {
 // Writes the own winners of threshold t: keys above it in thread order, then those at it, of
 // which the first t.remaining over every rank's keys in thread order are taken. Returns false,
 // writing nothing, when `whole_ties` is set and the keys at the threshold are not all taken.
-template <class Keys, class Mine, class OwnE>
-SGL_DEVICE bool
-emit_own(const Params& p, int row, Keys& keys, const Threshold& t, Smem& sm, bool whole_ties, Mine mine, OwnE own_e) {
-  const int tid = threadIdx.x;
+template <class Keys, class Mine, class Position>
+SGL_DEVICE bool emit_own(
+    const Params& p, int row, Keys& keys, const Threshold& t, Smem& sm, bool whole_ties, Mine mine, Position own_pos) {
+  const int tid = row_thread();
   uint32_t equal = 0, own_greater = 0, own_equal = 0;
   keys.for_each([&](uint32_t k, int j) {
     const uint32_t m = high_bits(k - t.kmin, t.shift);
@@ -262,10 +287,9 @@ emit_own(const Params& p, int row, Keys& keys, const Threshold& t, Smem& sm, boo
   if (whole_ties && total_equal != t.remaining) return false;
 
   const int32_t* pt = p.page_table + static_cast<int64_t>(row) * p.page_table_stride;
-  const int32_t* pos = p.positions + static_cast<int64_t>(row) * kTopK;
   int32_t* o = p.out + static_cast<int64_t>(row) * kTopK;
   const auto local_slot = [&](int j) {
-    const int g = pos[own_e(j)];
+    const int g = own_pos(j);
     return (pt[g / p.span] * p.span + g % p.span) / kWorld;
   };
   uint32_t taken = 0;
@@ -299,9 +323,10 @@ emit_own(const Params& p, int row, Keys& keys, const Threshold& t, Smem& sm, boo
 
 // Global selection over every rank's keys ahead of its cut. Unless kDone, the row must pull the
 // full rows.
-SGL_DEVICE CutOutcome select_cut(const Params& p, int row, int64_t off, int len, const OwnKeys& own_keys, Smem& sm) {
+SGL_DEVICE CutOutcome select_cut(
+    const Params& p, int row, int64_t off, int len, const OwnKeys& own_keys, const OwnCandidates& own, Smem& sm) {
   __shared__ uint32_t hdr[kWorld][kHeaderWords];
-  const int tid = threadIdx.x;
+  const int tid = row_thread();
   CutKeys keys;
 #pragma unroll
   for (int j = 0; j < kPerRank; ++j)
@@ -366,25 +391,25 @@ SGL_DEVICE CutOutcome select_cut(const Params& p, int row, int64_t off, int len,
       sm,
       /*whole_ties=*/true,
       [](int j) { return j < kPerRank; },
-      [&](int j) { return j * kThreads + tid; });
+      [&](int j) { return own.position[j]; });
   return {done ? CutResult::kDone : CutResult::kFullKnownThreshold, t};
 }
 
 // Global selection over every rank's full row, in dcp_global_slots_kernel's key layout. With kKnown,
 // `known` is the full set's threshold, which then is not searched again.
 template <bool kKnown>
-SGL_DEVICE void
-select_full(const Params& p, int row, int64_t off, int len, const float* own, Smem& sm, const Threshold& known) {
+SGL_DEVICE void select_full(
+    const Params& p, int row, int64_t off, int len, const OwnCandidates& own, Smem& sm, const Threshold& known) {
   using Keys = CandidateKeys<kWorld>;
   static_assert(Keys::kPer == kWorld * kPerRank, "a thread holds kPerRank scores of every rank");
-  const int tid = threadIdx.x;
+  const int tid = row_thread();
   // all pulls are issued before any is used, so the 7 links overlap in one round trip
   uint32_t raw[Keys::kPer];
 #pragma unroll
   for (int j = 0; j < Keys::kPer; ++j) {
     const int r = j / kPerRank;
     const int e = (j % kPerRank) * kThreads + tid;
-    raw[j] = r == p.rank ? __float_as_uint(own[e]) : p.data[r][off + e];
+    raw[j] = p.data[r][off + e];
   }
   Keys keys;
   keys.valid = 0;
@@ -412,52 +437,151 @@ select_full(const Params& p, int row, int64_t off, int len, const float* own, Sm
       sm,
       /*whole_ties=*/false,
       [&](int j) { return j / kPerRank == p.rank; },
-      [&](int j) { return (j % kPerRank) * kThreads + tid; });
+      [&](int j) { return own.position[j % kPerRank]; });
 }
 
-__global__ __launch_bounds__(kThreads) void dcp_topk_gather_kernel(const Params p) {
-  __shared__ Smem sm;
-  const int tid = threadIdx.x;
-  for (int row = static_cast<int>(blockIdx.x); row < p.rows; row += static_cast<int>(gridDim.x)) {
-    const uint32_t flag = next_flag(p.state[row]);
-    const int64_t off = static_cast<int64_t>(flag & 1u) * kHalfWords + static_cast<int64_t>(row) * kRowWords;
-    const float* own = p.scores + static_cast<int64_t>(row) * kTopK;
-    const int len = p.global_lens[row];
-    const int n_own = rank_count(len, p.rank);
+// Row `row` once its own candidates are known: exchange, global select, this rank's slots.
+SGL_DEVICE void gather_row(const Params& p, int row, uint32_t flag, const OwnCandidates& own, Smem& sm) {
+  const int tid = row_thread();
+  const int64_t off = static_cast<int64_t>(flag & 1u) * kHalfWords + static_cast<int64_t>(row) * kRowWords;
+  const int len = p.global_lens[row];
+  const int n_own = rank_count(len, p.rank);
 
-    OwnKeys own_keys;
-    own_keys.valid = 0;
+  OwnKeys own_keys;
+  own_keys.valid = 0;
 #pragma unroll
-    for (int i = 0; i < kPerRank; ++i) {
-      const int e = i * kThreads + tid;
-      own_keys.key[i] = 0;
-      if (e < n_own) {
-        own_keys.key[i] = ordered_key(own[e]);
-        own_keys.valid |= 1u << i;
-      }
+  for (int i = 0; i < kPerRank; ++i) {
+    own_keys.key[i] = 0;
+    if (i * kThreads + tid < n_own) {
+      own_keys.key[i] = ordered_key(own.score[i]);
+      own_keys.valid |= 1u << i;
     }
-    publish_row(p, own_keys, n_own, own, p.data[p.rank] + off, sm);
-    exchange_barrier(p, row, flag);
+  }
+  publish_row(own_keys, n_own, own, p.data[p.rank] + off, sm);
+  exchange_barrier(p, row, flag);
 
-    const CutOutcome cut = select_cut(p, row, off, len, own_keys, sm);
-    if (cut.result != CutResult::kDone) {
-      if (tid == 0) atomicAdd(&p.state[kMaxRows], 1);
-      lds_barrier();
-      if (cut.result == CutResult::kFullKnownThreshold) {
-        select_full<true>(p, row, off, len, own, sm, cut.t);
-      } else {
-        select_full<false>(p, row, off, len, own, sm, cut.t);
-      }
+  const CutOutcome cut = select_cut(p, row, off, len, own_keys, own, sm);
+  if (cut.result != CutResult::kDone) {
+    if (tid == 0) atomicAdd(&p.state[kMaxRows], 1);
+    lds_barrier();
+    if (cut.result == CutResult::kFullKnownThreshold) {
+      select_full<true>(p, row, off, len, own, sm, cut.t);
+    } else {
+      select_full<false>(p, row, off, len, own, sm, cut.t);
     }
-    if (tid == 0) p.state[row] = static_cast<int32_t>(flag);
-    if (row + static_cast<int>(gridDim.x) < p.rows) __syncthreads();
+  }
+  if (tid == 0) p.state[row] = static_cast<int32_t>(flag);
+}
+
+// The top-kTopK of the n scores at s in dcp_local_chunk_kernel's order: store(e, i, fetch(i)) for every
+// slot e of this thread, or store(e, -1, none) past a short row's end.
+template <class Fetch, class None, class Store>
+SGL_DEVICE void local_top(const float* s, int n, LocalSmem<kLocalPer>& lds, Fetch fetch, None none, Store store) {
+  if (n <= kTopK) {
+#pragma unroll
+    for (int j = 0; j < kPerRank; ++j) {
+      const int e = j * kThreads + static_cast<int>(threadIdx.x);
+      const bool in = e < n;
+      store(static_cast<uint32_t>(e), in ? e : -1, in ? fetch(e) : none);
+    }
+    return;
+  }
+  select_local<kLocalPer>(s, n, lds, fetch, store);
+}
+
+// Chunk c of a row of nch chunks -> its candidates in the scratch, then its flag.
+SGL_DEVICE void
+select_chunk(const Params& p, const LocalParams& q, int row, int c, int nch, uint32_t flag, LocalSmem<kLocalPer>& lds) {
+  constexpr int kChunk = kLocalPer * kThreads;
+  const int begin = c * kChunk;
+  const int end = c == nch - 1 ? q.lens[row] : begin + kChunk;
+  const int64_t at = (static_cast<int64_t>(row) * q.max_chunks + c) * kTopK;
+  float* os = q.chunk_scores + at;
+  int32_t* op = q.chunk_positions + at;
+  const float* s = q.logits + row * q.stride + begin;
+  local_top(
+      s,
+      end - begin,
+      lds,
+      [&](int i) { return s[i]; },
+      __uint_as_float(kNegInfBits),
+      [&](uint32_t e, int i, float v) {
+        os[e] = v;
+        op[e] = i < 0 ? -1 : (begin + i) * kWorld + p.rank;
+      });
+  // the signaling wave must not release before the other waves finish their stores
+  __syncthreads();
+  if (threadIdx.x == 0)
+    __hip_atomic_store(&q.chunk_flags[row * kMaxChunks + c], flag, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+}
+
+SGL_DEVICE void wait_chunks(const LocalParams& q, int row, int nch, uint32_t flag) {
+  const int tid = threadIdx.x;
+  if (tid < nch) {
+    const uint32_t* fp = &q.chunk_flags[row * kMaxChunks + tid];
+    const uint64_t t0 = __builtin_amdgcn_s_memrealtime();
+    while (__hip_atomic_load(fp, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != flag) {
+      if ((__builtin_amdgcn_s_memrealtime() - t0) > kWaitTimeoutTicks) __builtin_trap();
+    }
+  }
+  __syncthreads();
+}
+
+struct Candidate {
+  float score;
+  int32_t position;
+};
+
+// The row's candidates this thread owns, as the separate local step would have stored them.
+SGL_DEVICE OwnCandidates
+select_own(const Params& p, const LocalParams& q, int row, int nch, uint32_t flag, LocalSmem<kLocalPer>& lds) {
+  const bool chunked = nch > 1;
+  if (chunked) wait_chunks(q, row, nch, flag);
+  const int64_t base = static_cast<int64_t>(row) * q.max_chunks * kTopK;
+  const float* s = chunked ? q.chunk_scores + base : q.logits + row * q.stride;
+  OwnCandidates own;
+  local_top(
+      s,
+      chunked ? nch * kTopK : q.lens[row],
+      lds,
+      [&](int i) { return Candidate{s[i], chunked ? q.chunk_positions[base + i] : i * kWorld + p.rank}; },
+      Candidate{__uint_as_float(kNegInfBits), -1},
+      [&](uint32_t e, int, Candidate c) {
+#pragma unroll
+        for (int j = 0; j < kPerRank; ++j) {
+          if (e == static_cast<uint32_t>(j * kThreads) + threadIdx.x) {
+            own.score[j] = c.score;
+            own.position[j] = c.position;
+          }
+        }
+      });
+  return own;
+}
+
+__global__ __launch_bounds__(kThreads) void dcp_topk_gather_kernel(const Params p, const LocalParams q) {
+  __shared__ LocalSmem<kLocalPer> lds;
+  const int grid = static_cast<int>(gridDim.x);
+  const auto chunks_of = [&](int row) { return local_chunk_count<kLocalPer>(q.lens[row], q.min_chunks, q.max_chunks); };
+  if (q.max_chunks > 1) {
+    for (int task = static_cast<int>(blockIdx.x); task < p.rows * q.max_chunks; task += grid) {
+      const int row = task % p.rows, c = task / p.rows;
+      const int nch = chunks_of(row);
+      if (nch > 1 && c < nch) select_chunk(p, q, row, c, nch, next_flag(p.state[row]), lds);
+    }
+  }
+  for (int row = static_cast<int>(blockIdx.x); row < p.rows; row += grid) {
+    const uint32_t flag = next_flag(p.state[row]);
+    const OwnCandidates own = select_own(p, q, row, chunks_of(row), flag, lds);
+    gather_row(p, row, flag, own, lds.sm);
+    if (row + grid < p.rows) __syncthreads();
   }
 }
 
 }  // namespace dcp_topk_gather_hip_detail
 
 struct DcpTopkGatherHip {
-  static uint32_t resolve_grid(const int64_t n_rows, const DLDevice dev) {
+  // Blocks for `tasks` rows and chunks, at most one a compute unit: every block must be resident.
+  static uint32_t resolve_grid(const int64_t tasks, const DLDevice dev) {
     using namespace dcp_topk_gather_hip_detail;
     static int cu_count[64] = {};
     static int max_occ[64] = {};
@@ -492,7 +616,7 @@ struct DcpTopkGatherHip {
       }
     }
     const int64_t max_resident = static_cast<int64_t>(active_cus);
-    return static_cast<uint32_t>(n_rows < max_resident ? n_rows : max_resident);
+    return static_cast<uint32_t>(tasks < max_resident ? tasks : max_resident);
   }
 
   static int64_t grid_size(const tvm::ffi::TensorView scores) {
@@ -506,8 +630,12 @@ struct DcpTopkGatherHip {
   }
 
   static void
-  run(const tvm::ffi::TensorView scores,
-      const tvm::ffi::TensorView positions,
+  run(const tvm::ffi::TensorView logits,
+      const tvm::ffi::TensorView local_lens,
+      const tvm::ffi::TensorView chunk_scores,
+      const tvm::ffi::TensorView chunk_positions,
+      const tvm::ffi::TensorView chunk_flags,
+      const int64_t min_chunks,
       const tvm::ffi::TensorView global_lens,
       const tvm::ffi::TensorView page_table,
       const tvm::ffi::TensorView out,
@@ -521,20 +649,34 @@ struct DcpTopkGatherHip {
     using namespace host;
     using namespace dcp_topk_gather_hip_detail;
     auto rows = SymbolicSize{"rows"};
+    auto max_chunks = SymbolicSize{"max_chunks"};
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA, kDLROCM>();
-    TensorMatcher({rows, kTopK})  //
+    TensorMatcher({-1, -1})  //
+        .with_strides({-1, 1})
         .with_dtype<float>()
         .with_device(device)
-        .verify(scores);
+        .verify(logits);
+    TensorMatcher({rows, max_chunks, kTopK})  //
+        .with_dtype<float>()
+        .with_device(device)
+        .verify(chunk_scores);
+    TensorMatcher({rows, max_chunks, kTopK})  //
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .verify(chunk_positions);
+    TensorMatcher({kMaxRows * kMaxChunks})  //
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .verify(chunk_flags);
     TensorMatcher({rows, kTopK})  //
         .with_dtype<int32_t>()
         .with_device(device)
-        .verify(positions)
         .verify(out);
     TensorMatcher({rows})  //
         .with_dtype<int32_t>()
         .with_device(device)
+        .verify(local_lens)
         .verify(out_len);
     TensorMatcher({-1})  //
         .with_dtype<int32_t>()
@@ -555,22 +697,29 @@ struct DcpTopkGatherHip {
         .verify(state);
 
     const int64_t n_rows = rows.unwrap();
+    const int64_t n_chunks = max_chunks.unwrap();
     const DLDevice dev = device.unwrap();
     CHECK_HOST(n_rows >= 1 && n_rows <= kMaxRows) << "rows " << n_rows << " out of [1, " << kMaxRows << "]";
+    CHECK_HOST(n_chunks >= 1 && n_chunks <= kMaxChunks) << "max_chunks " << n_chunks << " out of [1, 8]";
+    // select_own keeps a one-chunk row's candidates in registers, which needs the row resident
+    using Keys = RowKeys<kLocalPer>;
+    CHECK_HOST(min_chunks >= 2 && (min_chunks - 1) * kLocalPer <= Keys::kReg + Keys::kLds)
+        << "min_chunks " << min_chunks;
+    CHECK_HOST(n_chunks > 1 || logits.size(1) <= (min_chunks - 1) * kLocalPer * kThreads)
+        << "logits of width " << logits.size(1) << " need chunks";
+    CHECK_HOST(logits.size(0) >= n_rows) << "one logits row per row";
     CHECK_HOST(global_lens.size(0) >= n_rows && page_table.size(0) >= n_rows) << "one length and page row per row";
     CHECK_HOST(data_offset >= 0 && data_offset % alignof(uint4) == 0) << "data_offset must be 16-byte aligned";
     // dcp_a2a_hip.py sizes the region; a layout change here must resize it there
     CHECK_HOST(data_bytes == 2 * kHalfWords * static_cast<int64_t>(sizeof(uint32_t)))
         << "top-k IPC region is " << data_bytes << " bytes, the kernel needs " << 2 * kHalfWords * 4;
-    const uint32_t grid = resolve_grid(n_rows, dev);
+    const uint32_t grid = resolve_grid(n_rows * n_chunks, dev);
 
     auto* communicator = reinterpret_cast<aiter::CustomAllreduce*>(comm);
     CHECK_HOST(communicator->world_size_ == kWorld) << "DCP top-k gather requires world_size == 8";
 
     const auto* dptrs = static_cast<const int64_t*>(data_ptrs.data_ptr());
     Params params{
-        .scores = static_cast<const float*>(scores.data_ptr()),
-        .positions = static_cast<const int32_t*>(positions.data_ptr()),
         .global_lens = static_cast<const int32_t*>(global_lens.data_ptr()),
         .page_table = static_cast<const int32_t*>(page_table.data_ptr()),
         .page_table_stride = page_table.stride(0),
@@ -588,7 +737,17 @@ struct DcpTopkGatherHip {
       params.flags[i] =
           reinterpret_cast<uint32_t*>(reinterpret_cast<char*>(communicator->sg_.signals[i]) + sizeof(aiter::Signal));
     }
-    LaunchKernel(grid, kThreads, dev)(dcp_topk_gather_kernel, params);
+    const LocalParams local{
+        .logits = static_cast<const float*>(logits.data_ptr()),
+        .stride = logits.stride(0),
+        .lens = static_cast<const int32_t*>(local_lens.data_ptr()),
+        .chunk_scores = static_cast<float*>(chunk_scores.data_ptr()),
+        .chunk_positions = static_cast<int32_t*>(chunk_positions.data_ptr()),
+        .chunk_flags = static_cast<uint32_t*>(chunk_flags.data_ptr()),
+        .min_chunks = static_cast<int32_t>(min_chunks),
+        .max_chunks = static_cast<int32_t>(n_chunks),
+    };
+    LaunchKernel(grid, kThreads, dev)(dcp_topk_gather_kernel, params, local);
   }
 };
 

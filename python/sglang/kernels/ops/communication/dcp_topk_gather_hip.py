@@ -5,7 +5,11 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
-from sglang.kernels.ops.attention.dsa.dcp_topk_hip import TOPK
+from sglang.kernels.ops.attention.dsa.dcp_topk_hip import (
+    LOCAL_MIN_CHUNKS,
+    TOPK,
+    local_max_chunks,
+)
 from sglang.kernels.ops.communication.dcp_a2a_hip import (
     TOPK_DATA_BYTES,
     TOPK_DATA_OFFSET,
@@ -56,8 +60,8 @@ def supports_dcp_topk_gather_hip(
 
 
 def dcp_topk_gather_hip(
-    scores: torch.Tensor,
-    positions: torch.Tensor,
+    logits: torch.Tensor,
+    local_lens: torch.Tensor,
     global_lens: torch.Tensor,
     page_table: torch.Tensor,
     out: torch.Tensor,
@@ -65,15 +69,26 @@ def dcp_topk_gather_hip(
     span: int,
     comm: DcpLLComm,
 ) -> torch.Tensor:
-    """The global top-2048 of the ranks' dcp_local_candidates_hip scores, exchanged inside the
-    launch: this rank's winners as local KV slots (slot // world) compacted to the front of
-    out [rows, 2048], -1 after, and their counts in out_len [rows].
+    """The global top-2048 of the ranks' logits, exchanged inside the launch: this rank's winners
+    as local KV slots (slot // world) compacted to the front of out [rows, 2048], -1 after, and
+    their counts in out_len [rows]. Row i of logits [rows, any width] holds this rank's
+    local_lens[i] scores, local position j being global position j * world + rank.
 
-    Equal to dcp_global_slots_hip over the all-gathered scores followed by
+    Equal to dcp_local_candidates_hip, dcp_global_slots_hip over the all-gathered scores and
     dcp_localize_compact. Every rank of the group must run it in the same order."""
+    rows = local_lens.shape[0]
+    chunk_scores = torch.empty(
+        (rows, local_max_chunks(logits.shape[1]), TOPK),
+        dtype=torch.float32,
+        device=logits.device,
+    )
     _gather_module().run(
-        scores,
-        positions,
+        logits,
+        local_lens.to(torch.int32),
+        chunk_scores,
+        torch.empty_like(chunk_scores, dtype=torch.int32),
+        comm.topk_chunk_flags,
+        LOCAL_MIN_CHUNKS,
         global_lens,
         page_table,
         out,

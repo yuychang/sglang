@@ -83,16 +83,13 @@ class DcpTopKHip:
         global_lens = global_lens.to(torch.int32)
         rows, topk = slots.shape
         if supports_dcp_topk_hip(topk, world) and out_len.dtype == torch.int32:
-            scores, positions = dcp_local_candidates_hip(
-                logits, local_lens, world=world, rank=parallel.attn_dcp_rank
-            )
             comm = get_active_dcp_ll_comm(parallel.dcp_group)
             if page_table.dtype == torch.int32 and supports_dcp_topk_gather_hip(
                 rows=rows, topk=topk, world=world, comm=comm, device=logits.device
             ):
                 return dcp_topk_gather_hip(
-                    scores=scores,
-                    positions=positions,
+                    logits=logits,
+                    local_lens=local_lens,
                     global_lens=global_lens,
                     page_table=page_table,
                     out=slots,
@@ -100,6 +97,9 @@ class DcpTopKHip:
                     span=span,
                     comm=comm,
                 )
+            scores, positions = dcp_local_candidates_hip(
+                logits, local_lens, world=world, rank=parallel.attn_dcp_rank
+            )
             return dcp_global_slots_localized_hip(
                 parallel.dcp_group.all_gather(scores, dim=0),
                 positions,
