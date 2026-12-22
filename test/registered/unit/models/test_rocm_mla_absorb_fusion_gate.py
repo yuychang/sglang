@@ -237,7 +237,7 @@ class TestPluginAttentionUpToOProj(CustomTestCase):
             )
         absorb.assert_not_called()
         self.assertEqual(output, "output")
-        self.assertIs(given[0], done)
+        self.assertIs(given[0], done.core)
 
 
 class TestPrepareHandsTheRowsToTheFrontAndCore(CustomTestCase):

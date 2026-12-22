@@ -1394,7 +1394,10 @@ class DeepseekMLARocmForwardMixin:
             )
 
         if isinstance(attn_output, PreOProj):
-            output, _ = self.o_proj(attn_output)
+            # o_proj may be wrapped (row padding, routed output buffers): it gets the
+            # tensor V absorb would hand it, and the gate is dropped on the side
+            self._drop_output_gate()
+            output, _ = self.o_proj(attn_output.core)
             if self.next_skip_topk is None:
                 return output
             return output, topk_indices if self.next_skip_topk else None
@@ -1565,6 +1568,10 @@ class DeepseekMLARocmForwardMixin:
         self: DeepseekV2AttentionMLA,
     ) -> Optional[torch.Tensor]:
         return None
+
+    def _drop_output_gate(self: DeepseekV2AttentionMLA) -> None:
+        """A plugin's attention applied the output gate: a gated attention forgets the one
+        this forward has pending."""
 
     def _get_dcp_q_b_wq_b_weight(
         self: DeepseekV2AttentionMLA,

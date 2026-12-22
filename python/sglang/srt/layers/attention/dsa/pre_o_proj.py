@@ -3,7 +3,8 @@ import torch
 
 
 class PreOProj(msgspec.Struct, frozen=True):
-    """o_proj's input [rows, heads * v_head_dim], V absorbed and the output gate applied: what
-    a monokernel plugin returns for an attention it ran up to there in one launch."""
+    """An attention a monokernel plugin ran up to o_proj's input in one launch: ``core``
+    [rows, heads * v_head_dim] has V absorbed and the output gate applied. It tells the MLA
+    core what the backend returned; o_proj itself is handed the plain tensor."""
 
     core: torch.Tensor

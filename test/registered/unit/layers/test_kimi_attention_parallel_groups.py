@@ -11,7 +11,12 @@ import torch.nn.functional as F
 from sglang.srt.layers.attention.dsa.pre_o_proj import PreOProj
 from sglang.srt.layers.dp_attention import initialize_dp_attention_flags
 from sglang.srt.layers.linear import QKVParallelLinear, RowParallelLinear
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models.deepseek_common.attention_forward_methods import (
+    forward_mla_rocm,
+)
 from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention, KimiK3MLAAttention
+from sglang.srt.models.kimi_k3_amd.moe import pad_o_proj_rows
 from sglang.srt.runtime_context import SpawnRanks, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -131,21 +136,43 @@ class TestKimiAttentionParallelGroups(CustomTestCase):
         reset_context()
         self.addCleanup(reset_context)
 
-    def test_a_gated_plugin_core_is_not_gated_again(self):
-        """A monokernel's attention hands o_proj an input that is gated already; the layer's
-        pending gate must be dropped, not applied, and not left for the next forward."""
+    def test_a_plugin_core_passes_the_wrapped_o_proj_ungated(self):
+        """A monokernel's attention returns o_proj's input, gated already. The served recipe
+        wraps o_proj twice, for the gate and for row padding, and either may touch the
+        input: it has to be a plain tensor (a marker object once stopped the server at its
+        first capture), and the layer's pending gate must be dropped, not applied again."""
         server = ServerArgs(model_path="dummy", device="cpu")
         publish(server, role="test", ranks=SpawnRanks(world_rank=0))
         initialize_dp_attention_flags(server)
-        module, _ = build_kimi("mla", True)
-        core = torch.randn(2, module.o_proj.weight.shape[1])
-        module._gate_hidden_states = torch.randn(2, 32)
-        module._return_pre_o_proj = True
-        with patch.object(module, "_compute_output_gate") as gate:
-            module.o_proj.forward(PreOProj(core=core))
-        gate.assert_not_called()
-        self.assertIs(module._pre_o_proj_out, core)
-        self.assertIsNone(module._gate_hidden_states)
+        # rows a multiple of TP, as served, and rows the wrapper pads
+        for rows in (8, 6):
+            with self.subTest(rows=rows):
+                module, _ = build_kimi("mla", True)
+                pad_o_proj_rows(module.o_proj, tp_size=8, row_shards=lambda n: True)
+                module.o_proj.register_forward_pre_hook(
+                    lambda _, args: self.assertIsInstance(args[0], torch.Tensor)
+                )
+                core = torch.randn(rows, module.o_proj.weight.shape[1])
+                attention = torch.nn.Module()
+                attention.forward = lambda *args, **kwargs: PreOProj(core=core)
+                module.attn_mqa = attention
+                module.current_attention_backend = "dsa"
+                module._gate_hidden_states = torch.randn(rows, 32)
+                module._return_pre_o_proj = True
+                q = torch.empty(rows, 1, 4)
+                with (
+                    patch.object(module, "_compute_output_gate") as gate,
+                    patch.object(forward_mla_rocm, "rocm_absorb_v_bmm") as absorb,
+                ):
+                    module.forward_absorb_rocm_core(
+                        q, q, q, q,
+                        SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY),
+                        None, torch.zeros(rows, dtype=torch.int64), None, None,
+                    )  # fmt: skip
+                gate.assert_not_called()
+                absorb.assert_not_called()
+                self.assertIs(module._pre_o_proj_out, core)
+                self.assertIsNone(module._gate_hidden_states)
 
     def test_projection_reload_math_and_policy(self):
         for dp in (1, 2):

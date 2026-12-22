@@ -35,7 +35,6 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers import layernorm_sp, zero_copy_context
 from sglang.srt.layers.activation import SiluAndMul, SituAndMul
-from sglang.srt.layers.attention.dsa.pre_o_proj import PreOProj
 from sglang.srt.layers.attention.dsa.utils import (
     maybe_prefetch_next_kimi_full_attention_kv,
 )
@@ -3115,8 +3114,6 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             def _gated_o_proj_forward(x, *args, **kwargs):
                 gate_input = self._gate_hidden_states
                 self._gate_hidden_states = None
-                if isinstance(x, PreOProj):
-                    x, gate_input = x.core, None  # gated already
                 if gate_input is not None and not isinstance(x, tuple):
                     gate = self._compute_output_gate(gate_input)
                     from sglang.kernels.ops.elementwise import mla_output_gate
@@ -3236,6 +3233,11 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         self._gate_hidden_states = None
         self.front_output_gate = None
         return mono_output_gate_hip({"gate": gate}, alt)
+
+    def _drop_output_gate(self) -> None:
+        # o_proj's gate wrapper still joins a gate stream this forward forked
+        self._gate_hidden_states = None
+        self.front_output_gate = None
 
     def _compute_output_gate(self, hidden_states: torch.Tensor) -> torch.Tensor:
         alt = self._gate_pending_stream
