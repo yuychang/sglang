@@ -1391,6 +1391,10 @@ class Envs:
     # Run gfx942 block-FP8 linears with the AITER CK blockscale GEMM instead of Triton.
     SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK = EnvBool(True)
 
+    # DCP8 decode on gfx950: select the rank's DSA candidates inside the top-k
+    # exchange launch. 0 runs the local select as its own launches; same bits.
+    SGLANG_OPT_DCP_TOPK_ONE_LAUNCH = EnvBool(True)
+
     # DSV4 Aiter flags
     SGLANG_OPT_USE_AITER_SILU_MUL = EnvBool(False)
     # Unified KV wired the fused qk-norm-rope kernel to decode only, so MTP

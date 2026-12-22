@@ -23,6 +23,11 @@ register_op(
     KernelBackend.JIT,
     spec.HIP_ONLY,
 )
+register_op(
+    "communication.dcp_topk_separate_hip",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+)
 
 # Fused all-reduce: cluster push (1-shot / 2-shot) and NVLS pull, named in compute order.
 for _mod, _fns in (

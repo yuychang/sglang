@@ -19,6 +19,10 @@ from sglang.kernels.ops.communication.dcp_topk_gather_hip import (
     dcp_topk_gather_hip,
     supports_dcp_topk_gather_hip,
 )
+from sglang.kernels.ops.communication.dcp_topk_separate_hip import (
+    dcp_topk_separate_hip,
+)
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -87,6 +91,18 @@ class DcpTopKHip:
             if page_table.dtype == torch.int32 and supports_dcp_topk_gather_hip(
                 rows=rows, topk=topk, world=world, comm=comm, device=logits.device
             ):
+                if not envs.SGLANG_OPT_DCP_TOPK_ONE_LAUNCH.get():
+                    return dcp_topk_separate_hip(
+                        logits=logits,
+                        local_lens=local_lens,
+                        global_lens=global_lens,
+                        page_table=page_table,
+                        out=slots,
+                        out_len=out_len,
+                        span=span,
+                        comm=comm,
+                        rank=parallel.attn_dcp_rank,
+                    )
                 return dcp_topk_gather_hip(
                     logits=logits,
                     local_lens=local_lens,

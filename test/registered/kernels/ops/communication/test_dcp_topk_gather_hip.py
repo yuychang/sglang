@@ -164,6 +164,19 @@ def _fused(logits, local, lens, table, comm):
     return out, out_len
 
 
+def _separate(logits, local, lens, table, rank: int, comm):
+    from sglang.kernels.ops.attention.dsa.dcp_topk_hip import TOPK
+    from sglang.kernels.ops.communication.dcp_topk_separate_hip import (
+        dcp_topk_separate_hip,
+    )
+
+    rows = lens.shape[0]
+    out = torch.empty((rows, TOPK), dtype=torch.int32, device=lens.device)
+    out_len = torch.empty(rows, dtype=torch.int32, device=lens.device)
+    dcp_topk_separate_hip(logits, local, lens, table, out, out_len, SPAN, comm, rank)
+    return out, out_len
+
+
 def _run(rank: int, port: int) -> None:
     from sglang.kernels.ops.attention.dsa.dcp_topk_hip import TOPK
     from sglang.kernels.ops.communication.dcp_topk_gather_hip import (
@@ -226,6 +239,13 @@ def _run(rank: int, port: int) -> None:
                 torch.cuda.synchronize()
                 assert torch.equal(out_len, want_len), f"rank {rank} rows {rows}"
                 assert torch.equal(out, want), f"rank {rank} rows {rows}"
+                # the separate launches share the epochs and give the same bits
+                out, out_len = _separate(logits, local, lens, table, rank, comm)
+                torch.cuda.synchronize()
+                assert torch.equal(out_len, want_len), (
+                    f"rank {rank} rows {rows} separate"
+                )
+                assert torch.equal(out, want), f"rank {rank} rows {rows} separate"
             pulled = int(comm.topk_state[-1]) - pulled_before
             # a row pulls the full rows on every rank or on none
             all_pulled = [None] * WORLD_SIZE
