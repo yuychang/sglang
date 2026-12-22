@@ -966,19 +966,36 @@ def _fp4_topk_dcp1(
         padded_out[q_offset:].fill_(-1)
     out_slice = padded_out[:q_offset] if padded_out is not None else None
     strided_tables = block_tables[:q_offset:next_n]
-    topk_result = fp4_decode_scored_topk(
-        indexer,
-        forward_batch,
-        metadata,
-        q_slice,
-        w_slice,
-        buffers,
-        strided_tables,
-        query_starts,
-        row_ends,
-        width,
-        out=out_slice,
-    )
+    # A monokernel plugin's scorer and top-k, set on the indexer for one forward; it returns
+    # fp4_decode_topk's slots and serves only the batches that selector takes.
+    plugin_topk = indexer.__dict__.get("_mono_topk")
+    if (
+        plugin_topk is not None
+        and _fp4_topk_page_table_1(indexer, forward_batch, metadata, q_offset, width)
+        is not None
+    ):
+        topk_result = plugin_topk(
+            query=q_slice,
+            weights=w_slice,
+            buffers=buffers,
+            request_tables=strided_tables,
+            row_ends=row_ends,
+            out=out_slice,
+        )
+    else:
+        topk_result = fp4_decode_scored_topk(
+            indexer,
+            forward_batch,
+            metadata,
+            q_slice,
+            w_slice,
+            buffers,
+            strided_tables,
+            query_starts,
+            row_ends,
+            width,
+            out=out_slice,
+        )
     if topk_result is None:
         request_tables = _fp4_request_tables(
             forward_batch,
