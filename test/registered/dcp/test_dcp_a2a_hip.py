@@ -23,11 +23,11 @@ def _fake_comm(device: torch.device) -> dcp_a2a_hip.DcpLLComm:
 
 
 def test_dcp_a2a_hip_output_gate_eligibility_contracts() -> None:
-    """Negative-branch contract: _prepare_fused_gate validates D, dtype, shape, and stride."""
+    """Negative-branch contract: prepare_fused_gate validates D, dtype, shape, and stride."""
     cpu = torch.device("cpu")
-    assert dcp_a2a_hip._prepare_fused_gate(None, 8, 12, 128, cpu) is None
+    assert dcp_a2a_hip.prepare_fused_gate(None, 8, 12, 128, cpu) is None
     assert (
-        dcp_a2a_hip._prepare_fused_gate(
+        dcp_a2a_hip.prepare_fused_gate(
             torch.zeros(8, 1536, dtype=torch.bfloat16), 8, 12, 128, cpu
         )
         is None
@@ -36,21 +36,21 @@ def test_dcp_a2a_hip_output_gate_eligibility_contracts() -> None:
         dev = torch.device("cuda:0")
         # Strided [8, 1536] from front [8, 3808] buffer uses zero-copy span with row_vecs = 3808 // 8.
         strided_gate = torch.zeros(8, 3808, dtype=torch.bfloat16, device=dev)[:, 2272:]
-        spec = dcp_a2a_hip._prepare_fused_gate(strided_gate, 8, 12, 128, dev)
+        spec = dcp_a2a_hip.prepare_fused_gate(strided_gate, 8, 12, 128, dev)
         assert spec is not None
         span, row_vecs = spec
         assert row_vecs == 3808 // 8
         assert span.data_ptr() == strided_gate.data_ptr()
         # Wrong D (512), wrong width, or wrong dtype return None (trigger fallback).
-        assert dcp_a2a_hip._prepare_fused_gate(strided_gate, 8, 12, 512, dev) is None
+        assert dcp_a2a_hip.prepare_fused_gate(strided_gate, 8, 12, 512, dev) is None
         assert (
-            dcp_a2a_hip._prepare_fused_gate(
+            dcp_a2a_hip.prepare_fused_gate(
                 torch.zeros(8, 1535, dtype=torch.bfloat16, device=dev), 8, 12, 128, dev
             )
             is None
         )
         assert (
-            dcp_a2a_hip._prepare_fused_gate(
+            dcp_a2a_hip.prepare_fused_gate(
                 torch.zeros(8, 1536, dtype=torch.float16, device=dev), 8, 12, 128, dev
             )
             is None

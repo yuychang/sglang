@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
@@ -137,7 +138,7 @@ def dcp_a2a_hip_shape_eligible(
     )
 
 
-def _prepare_fused_gate(
+def prepare_fused_gate(
     output_gate: Optional[torch.Tensor],
     b: int,
     h_local: int,
@@ -169,6 +170,25 @@ def _prepare_fused_gate(
     return None
 
 
+def run_on_validated_stream(
+    comm: DcpLLComm, device: torch.device, launch: Callable[[], None]
+) -> None:
+    """Run ``launch`` on the caller's stream, or on ``comm``'s pinned one when the caller's was never checked
+    for the compute units the kernels' waiting blocks need."""
+    caller_stream = torch.cuda.current_stream(device)
+    if (
+        comm.a2a_stream is not None
+        and caller_stream.cuda_stream not in comm.a2a_validated_streams
+    ):
+        pinned = comm.a2a_stream
+        pinned.wait_stream(caller_stream)
+        with torch.cuda.stream(pinned):
+            launch()
+        caller_stream.wait_stream(pinned)
+    else:
+        launch()
+
+
 def dcp_a2a_lse_reduce_hip(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
@@ -185,7 +205,7 @@ def dcp_a2a_lse_reduce_hip(
     b, h_total, d = cp_attn_out.shape
     h_local = h_total // WORLD_SIZE
     out = cp_attn_out.new_empty((b, h_local, d))
-    gate_spec = _prepare_fused_gate(output_gate, b, h_local, d, cp_attn_out.device)
+    gate_spec = prepare_fused_gate(output_gate, b, h_local, d, cp_attn_out.device)
 
     def _launch() -> None:
         if gate_spec is not None:
@@ -212,18 +232,7 @@ def dcp_a2a_lse_reduce_hip(
                 bool(is_lse_base_on_e),
             )
 
-    caller_stream = torch.cuda.current_stream(cp_attn_out.device)
-    if (
-        comm.a2a_stream is not None
-        and caller_stream.cuda_stream not in comm.a2a_validated_streams
-    ):
-        pinned = comm.a2a_stream
-        pinned.wait_stream(caller_stream)
-        with torch.cuda.stream(pinned):
-            _launch()
-        caller_stream.wait_stream(pinned)
-    else:
-        _launch()
+    run_on_validated_stream(comm, cp_attn_out.device, _launch)
     if output_gate is not None and gate_spec is None:
         out = (out.flatten(1, 2) * torch.sigmoid(output_gate)).view(b, h_local, d)
     return out
