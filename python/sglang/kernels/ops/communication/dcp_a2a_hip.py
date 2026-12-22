@@ -13,6 +13,8 @@ if TYPE_CHECKING:
     from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
     from tvm_ffi.module import Module
 
+    from sglang.kernels.ops.communication.dcp_vproj_a2a_hip import DcpVprojComm
+
 WORLD_SIZE: int = 8
 NUM_BLOCKS: int = 64
 MAX_SLOTS: int = 4608
@@ -42,6 +44,8 @@ class DcpLLComm(NamedTuple):
     a2a_enabled: bool = True
     a2a_stream: Optional[torch.cuda.Stream] = None
     a2a_validated_streams: frozenset[int] = frozenset()
+    # the fused V projection and exchange's inboxes, where every rank has them
+    vproj: Optional[DcpVprojComm] = None
 
 
 def preflight_dcp_a2a_hip() -> bool:

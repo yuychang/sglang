@@ -1,7 +1,7 @@
-"""DCP8 split merge, V projection, exchange and LSE combine in one launch (csrc/dsa/dcp_vproj_a2a_hip.cuh).
+"""DCP8 V projection, exchange and LSE combine in one launch (csrc/dsa/dcp_vproj_a2a_hip.cuh).
 
-Bitwise ``sparse_mla_decode_gfx950``'s ``_merge_kernel`` (for split rows), then ``dsa_bmm96_wvc`` up to its
-``MAX_TOKENS`` rows and ``torch.bmm`` past them, then ``dcp_a2a_lse_reduce_hip``, for 96 heads.
+Bitwise ``dsa_bmm96_wvc`` up to its ``MAX_TOKENS`` rows and ``torch.bmm`` past them, then
+``dcp_a2a_lse_reduce_hip``, for 96 heads.
 """
 
 from __future__ import annotations
@@ -28,7 +28,6 @@ NUM_BLOCKS: int = 2 * NUM_HEADS
 _LOCAL_HEADS: int = NUM_HEADS // WORLD_SIZE
 _HEAD_DIM: int = 128
 MAX_ROWS: int = 96
-MAX_SPLIT_ROWS: int = 32
 
 
 class DcpVprojComm(NamedTuple):
@@ -72,53 +71,43 @@ def create_dcp_vproj_comm(cpu_group, device: torch.device) -> Optional[DcpVprojC
 
 
 def can_use_dcp_vproj_a2a(
-    partials: torch.Tensor,
+    attn_output: torch.Tensor,
     lse: torch.Tensor,
     w_vc_tiled: Optional[torch.Tensor],
-    *,
-    splits: int = 1,
 ) -> bool:
     """Coverage by shape and dtype, the same on every rank."""
-    rows, rest = divmod(partials.shape[0], splits)
     return (
         w_vc_tiled is not None
-        and rest == 0
-        and 0 < rows <= (MAX_ROWS if splits == 1 else MAX_SPLIT_ROWS)
-        and splits in (1, 2, 4, 8)
-        and partials.shape[1:] == (NUM_HEADS, 512)
-        and partials.dtype == (torch.bfloat16 if splits == 1 else torch.float32)
+        and attn_output.ndim == 3
+        and 0 < attn_output.shape[0] <= MAX_ROWS
+        and attn_output.shape[1:] == (NUM_HEADS, 512)
+        and attn_output.dtype == torch.bfloat16
         and lse.dtype == torch.float32
-        and lse.shape == partials.shape[:2]
+        and lse.shape == attn_output.shape[:2]
     )
 
 
 def dcp_vproj_a2a_hip(
-    partials: torch.Tensor,
+    attn_output: torch.Tensor,
     lse: torch.Tensor,
     w_vc_tiled: torch.Tensor,
     ll_comm: DcpLLComm,
     comm: DcpVprojComm,
     *,
-    splits: int = 1,
     is_lse_base_on_e: bool = True,
     output_gate: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """This rank's [M, 12, 128] heads, gated if a gate is given.
-
-    ``partials`` and ``lse``: the rank's bf16 [M, 96, 512] attention output and its [M, 96] LSE, or with
-    ``splits`` > 1 the attention kernel's fp32 [M * splits, 96, 512] and [M * splits, 96] before the merge."""
-    rows = partials.shape[0] // splits
-    device = partials.device
+    """[M, 96, 512] partials and their [M, 96] LSE -> this rank's [M, 12, 128] heads, gated if given."""
+    rows = attn_output.shape[0]
+    device = attn_output.device
     lse = lse.contiguous()
-    out = torch.empty(
-        (rows, _LOCAL_HEADS, _HEAD_DIM), dtype=torch.bfloat16, device=device
-    )
+    out = attn_output.new_empty((rows, _LOCAL_HEADS, _HEAD_DIM))
     gate = prepare_fused_gate(output_gate, rows, _LOCAL_HEADS, _HEAD_DIM, device)
     gate_span, gate_row_vecs = gate if gate is not None else (out.new_empty(0), 0)
 
     def _launch() -> None:
         _module().run(
-            partials,
+            attn_output,
             w_vc_tiled,
             lse,
             out,
@@ -127,7 +116,6 @@ def dcp_vproj_a2a_hip(
             int(comm.comm._ptr),
             comm.epochs,
             bool(is_lse_base_on_e),
-            splits,
             # the order of operations of the kernel it stands in for
             4 if rows <= MAX_TOKENS else 1,
         )

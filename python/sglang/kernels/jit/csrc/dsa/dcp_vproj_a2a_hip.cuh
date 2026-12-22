@@ -1,9 +1,8 @@
-// DCP8 V projection, exchange and LSE combine of an MLA decode step in one launch (wave64, gfx950), with the
-// merge of split attention partials in front where the attention kernel split a row.
+// DCP8 V projection, exchange and LSE combine of an MLA decode step in one launch (wave64, gfx950).
 //
-// Replaces, bit for bit, sparse_mla_decode_gfx950.py's _merge_kernel, the V projection (dsa_bmm96_hip.cuh's
-// wvc_splitk4_kernel up to 24 rows, torch.bmm's GEMM past them) and dcp_a2a_hip.cuh's dcp_a2a_lse_kernel.
-//   1. Two blocks a head merge the head's splits, project [M, 512] @ [512, 128] and store the result in the
+// Replaces, bit for bit, the V projection (dsa_bmm96_hip.cuh's wvc_splitk4_kernel up to 24 rows, torch.bmm's
+// GEMM past them) and dcp_a2a_hip.cuh's dcp_a2a_lse_kernel.
+//   1. Two blocks a head project [M, 512] @ [512, 128], half of the columns each, and store the result in the
 //      head owner's uncached inbox (the own rank included).
 //   2. When its stores are acknowledged, a block raises its flag at the owner. No barrier before the exchange.
 //   3. The last blocks each wait for one local head's flags from every rank, weight its partials by their
@@ -45,7 +44,7 @@ inline constexpr int kWaves = 16;
 inline constexpr int kThreads = kWaves * kWave;
 inline constexpr int kBlocks = kHeads * kHalves;
 inline constexpr int kMaxRows = 96;
-inline constexpr int kMaxSplitRows = 32;                 // rows with a merge or a projection split over K
+inline constexpr int kMaxSplitKRows = 32;                // rows of a projection split over K
 inline constexpr int kVals = 4;                          // elements a lane sends and combines, 8 bytes
 inline constexpr int kRowLanes = kDim / kVals;
 inline constexpr int kFlags = kWorld * kHalves;          // a head's
@@ -66,10 +65,9 @@ struct Inbox {
 };
 
 struct Params {
-  const __hip_bfloat16* __restrict__ a;        // [M, kHeads, kIn]; unread when merging
-  const float* __restrict__ partials;          // [M * splits, kHeads, kIn] when merging
+  const __hip_bfloat16* __restrict__ a;        // [M, kHeads, kIn]
   const __hip_bfloat16* __restrict__ w_tiled;  // dsa_bmm96_hip.py's tile_bmm96_weight
-  const float* __restrict__ lse;               // [M, kHeads], or [M * splits, kHeads] when merging
+  const float* __restrict__ lse;               // [M, kHeads]
   uint2* __restrict__ out;                     // [M, kLocalHeads, kRowLanes]
   const uint2* __restrict__ gate;              // optional [M, kLocalHeads * kRowLanes], rows gate_stride apart
   int64_t gate_stride;
@@ -116,108 +114,13 @@ SGL_DEVICE void wait_stores() {
   asm volatile("" ::: "memory");
 }
 
-// ---- merge: _merge_kernel's arithmetic as Triton compiles it
-
-template <int kSplits>
-struct SplitWeights {
-  float w[kSplits];
-  float max;
-  float denom;
-};
-
-template <int kSplits>
-SGL_DEVICE SplitWeights<kSplits> split_weights(const Params& p, int row, int h) {
-  SplitWeights<kSplits> r;
-  float l[kSplits];
-  r.max = -INFINITY;
-#pragma unroll
-  for (int s = 0; s < kSplits; ++s) {
-    const float v = p.lse[(static_cast<int64_t>(row) * kSplits + s) * kHeads + h];
-    l[s] = v < -1e30f ? -INFINITY : v;
-  }
-#pragma unroll
-  for (int s = 0; s < kSplits; ++s) {
-    r.max = __builtin_fmaxf(r.max, l[s]);
-  }
-  float sum[kSplits];
-#pragma unroll
-  for (int s = 0; s < kSplits; ++s) {
-    r.w[s] = l[s] == -INFINITY ? 0.0f : __builtin_exp2f((l[s] - r.max) * 0x1.715476p+0f);
-    sum[s] = r.w[s];
-  }
-  // tl.sum's tree: splits kSplits / 2 apart first
-#pragma unroll
-  for (int d = kSplits / 2; d >= 1; d /= 2) {
-#pragma unroll
-    for (int s = 0; s < d; ++s) {
-      sum[s] += sum[s + d];
-    }
-  }
-  r.denom = sum[0];
-  return r;
-}
-
-// Element-wise sum over the splits: a Triton thread holds every second split, pairs of them two apart.
-template <int kSplits>
-SGL_DEVICE float merge_value(const float v[kSplits], const SplitWeights<kSplits>& s) {
-  // Triton keeps two splits' products apart; only the fused ones written below may be fused
-#pragma clang fp contract(off)
-  float part[2];
-#pragma unroll
-  for (int e = 0; e < 2; ++e) {
-    if constexpr (kSplits == 2) {
-      part[e] = s.w[e] * v[e];
-    } else {
-      const auto pair = [&](int i) {
-        return fmaf(v[i], s.w[i], v[i + 2] * s.w[i + 2]);
-      };
-      part[e] = pair(e);
-      if constexpr (kSplits == 8) part[e] += pair(e + 4);
-    }
-  }
-  return s.denom > 0.0f ? (part[0] + part[1]) / s.denom : 0.0f;
-}
-
 // ---- projection
 
-template <int kSplitK, int kSplits>
+// The K pieces' accumulators.
+template <int kSplitK>
 struct Lds {
-  // the K pieces' accumulators, then the merged rows, bf16
-  float acc[kSplitK > 1 ? kWaves : 1][kMaxSplitRows / 16][kWave][4];
-  uint64_t x[kSplits > 1 ? kMaxSplitRows : 1][kIn / 4];
+  float acc[kSplitK > 1 ? kWaves : 1][kMaxSplitKRows / 16][kWave][4];
 };
-
-// The merged rows' K piece of this wave, into the block's LDS: the four waves of a K piece take every fourth row.
-template <int kSplits, class L>
-SGL_DEVICE void merge_rows(const Params& p, int h, L& lds) {
-  const int wave = threadIdx.x / kWave;
-  const int lane = threadIdx.x % kWave;
-  const int piece = (wave % 4) * (kIn / 4);
-  for (int row = wave / 4 + (lane >> 4) * 4; row < p.m; row += 16) {
-    const SplitWeights<kSplits> s = split_weights<kSplits>(p, row, h);
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      const int c = piece + ((lane & 15) + 16 * j) * 4;
-      float4 v[kSplits];
-#pragma unroll
-      for (int i = 0; i < kSplits; ++i) {
-        const int64_t part = (static_cast<int64_t>(row) * kSplits + i) * kHeads + h;
-        v[i] = *reinterpret_cast<const float4*>(p.partials + part * kIn + c);
-      }
-      uint32_t word[2] = {0u, 0u};
-#pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        float parts[kSplits];
-#pragma unroll
-        for (int i = 0; i < kSplits; ++i) {
-          parts[i] = (&v[i].x)[e];
-        }
-        word[e / 2] |= static_cast<uint32_t>(float_to_bf16_rne(merge_value<kSplits>(parts, s))) << (16 * (e % 2));
-      }
-      lds.x[row][c / 4] = word[0] | (static_cast<uint64_t>(word[1]) << 32);
-    }
-  }
-}
 
 // Four bf16 columns a lane of a 16-row tile, to the head owner's inbox.
 SGL_DEVICE void push_tile(const Params& p, Inbox& box, int parity, int hl, int nb, int mt, const float v[4]) {
@@ -233,8 +136,9 @@ SGL_DEVICE void push_tile(const Params& p, Inbox& box, int parity, int hl, int n
   store_sys(&box.data[parity][hl][p.rank][nb][row][lane >> 4], word);
 }
 
-template <int kSplitK, int kSplits, class L>
-SGL_DEVICE void project_and_push(const Params& p, int h, int half, int parity, L& lds) {
+// Column half `half` of head h for every row.
+template <int kSplitK>
+SGL_DEVICE void project_and_push(const Params& p, int h, int half, int parity, Lds<kSplitK>& lds) {
   const int wave = threadIdx.x / kWave;
   const int lane = threadIdx.x % kWave;
   const int nb = half * kBlockTiles + wave / 4;
@@ -243,17 +147,13 @@ SGL_DEVICE void project_and_push(const Params& p, int h, int half, int parity, L
   const int hl = h % kLocalHeads;
   const int tiles = (p.m + 15) / 16;
   Inbox& box = *p.inbox[h / kLocalHeads];
-  const bf16x8* w = reinterpret_cast<const bf16x8*>(p.w_tiled) + ((static_cast<int64_t>(h) * kColTiles + nb) * kKTiles) * 64 + lane;
+  const bf16x8* w0 = reinterpret_cast<const bf16x8*>(p.w_tiled) + ((static_cast<int64_t>(h) * kColTiles + nb) * kKTiles) * 64 + lane;
 
   // eight elements of row m_idx at K tile k
   const auto load_a = [&](int m_idx, int k) {
     bf16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
     if (m_idx < p.m) {
-      if constexpr (kSplits > 1) {
-        v = *reinterpret_cast<const bf16x8*>(&lds.x[m_idx][k * 8 + k_grp * 2]);
-      } else {
-        v = *reinterpret_cast<const bf16x8*>(p.a + m_idx * p.stride_a_m + h * p.stride_a_h + k * 32 + k_grp * 8);
-      }
+      v = *reinterpret_cast<const bf16x8*>(p.a + m_idx * p.stride_a_m + h * p.stride_a_h + k * 32 + k_grp * 8);
     }
     return v;
   };
@@ -263,14 +163,10 @@ SGL_DEVICE void project_and_push(const Params& p, int h, int half, int parity, L
     bf16x8 wk[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      wk[i] = w[(piece * 4 + i) * 64];
-    }
-    if constexpr (kSplits > 1) {
-      merge_rows<kSplits>(p, h, lds);
-      k3_ll::lds_barrier();
+      wk[i] = w0[(piece * 4 + i) * 64];
     }
 #pragma unroll
-    for (int mt = 0; mt < kMaxSplitRows / 16; ++mt) {
+    for (int mt = 0; mt < kMaxSplitKRows / 16; ++mt) {
       if (mt >= tiles) break;
       fp32x4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
       bf16x8 a[4];
@@ -302,39 +198,45 @@ SGL_DEVICE void project_and_push(const Params& p, int h, int half, int parity, L
     }
   } else {
     static_assert(kSplitK == 1);
-    if constexpr (kSplits > 1) {
-      merge_rows<kSplits>(p, h, lds);
-      k3_ll::lds_barrier();
-    }
-    for (int mt = wave % 4; mt < tiles; mt += 4) {
-      fp32x4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
-      for (int k = 0; k < kKTiles; k += 4) {
-        bf16x8 wk[4], a[4];
+    // A wave's row tiles share its weights: one pass over K, each tile its own chain.
+    constexpr int kMine = (kMaxRows / 16 + 3) / 4;
+    constexpr int kChunk = 8;
+    const int first = wave % 4;
+    if (first < tiles) {
+      fp32x4 acc[kMine];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          wk[i] = w[(k + i) * 64];
-          a[i] = load_a(mt * 16 + r16, k + i);
+      for (int i = 0; i < kMine; ++i) {
+        acc[i] = {0.0f, 0.0f, 0.0f, 0.0f};
+      }
+      for (int k = 0; k < kKTiles; k += kChunk) {
+        bf16x8 wk[kChunk], a[kMine][kChunk];
+#pragma unroll
+        for (int j = 0; j < kChunk; ++j) {
+          wk[j] = w0[(k + j) * 64];
+#pragma unroll
+          for (int i = 0; i < kMine; ++i) {
+            a[i][j] = load_a((first + 4 * i) * 16 + r16, k + j);
+          }
         }
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          acc = __builtin_amdgcn_mfma_f32_16x16x32_bf16(wk[i], a[i], acc, 0, 0, 0);
+        for (int i = 0; i < kMine; ++i) {
+#pragma unroll
+          for (int j = 0; j < kChunk; ++j) {
+            acc[i] = __builtin_amdgcn_mfma_f32_16x16x32_bf16(wk[j], a[i][j], acc[i], 0, 0, 0);
+          }
         }
       }
-      const float v[4] = {acc[0], acc[1], acc[2], acc[3]};
-      push_tile(p, box, parity, hl, nb, mt, v);
+#pragma unroll
+      for (int i = 0; i < kMine; ++i) {
+        const float v[4] = {acc[i][0], acc[i][1], acc[i][2], acc[i][3]};
+        push_tile(p, box, parity, hl, nb, first + 4 * i, v);
+      }
     }
     stamp(p, 1);
   }
   if (half == 0 && wave == 1) {
     for (int row = lane; row < p.m; row += kWave) {
-      float v;
-      if constexpr (kSplits > 1) {
-        const SplitWeights<kSplits> s = split_weights<kSplits>(p, row, h);
-        v = s.denom > 0.0f ? s.max + __builtin_logf(s.denom) : -INFINITY;
-      } else {
-        v = p.lse[static_cast<int64_t>(row) * kHeads + h];
-      }
-      store_sys(&box.lse[parity][hl][p.rank][row], __float_as_uint(v));
+      store_sys(&box.lse[parity][hl][p.rank][row], __float_as_uint(p.lse[static_cast<int64_t>(row) * kHeads + h]));
     }
   }
 }
@@ -478,20 +380,26 @@ SGL_DEVICE void combine_head(const Params& p, int hl, int row0, int rows, uint32
       make_uint2(half_word[0] | (half_word[1] << 16), half_word[2] | (half_word[3] << 16));
 }
 
-template <int kSplitK, int kSplits, bool kHasGate>
+template <int kSplitK, bool kHasGate>
 __global__ __launch_bounds__(kThreads) void vproj_a2a_kernel(const Params p) {
-  __shared__ Lds<kSplitK, kSplits> lds;
+  __shared__ Lds<kSplitK> lds;
   const int bid = blockIdx.x;
-  const int h = bid / kHalves;
-  const int half = bid % kHalves;
   const uint32_t flag = k3_ll::next_flag(p.epochs, bid);
+  const int parity = static_cast<int>(flag & 1u);
   stamp(p, 0);
 
-  project_and_push<kSplitK, kSplits>(p, h, half, static_cast<int>(flag & 1u), lds);
-  wait_stores();
-  k3_ll::lds_barrier();
-  if (threadIdx.x == 0) {
-    store_sys(&p.inbox[h / kLocalHeads]->flags[h % kLocalHeads][p.rank * kHalves + half], flag);
+  const int h = bid / kHalves;
+  const int half = bid % kHalves;
+  if (h < kHeads) {
+    project_and_push<kSplitK>(p, h, half, parity, lds);
+    // Every store is acknowledged before the block's flag, and every flag is out before a wave of the block polls:
+    // polling waves can keep another wave of their block from issuing its store.
+    wait_stores();
+    k3_ll::lds_barrier();
+    if (threadIdx.x == 0) {
+      store_sys(&p.inbox[h / kLocalHeads]->flags[h % kLocalHeads][p.rank * kHalves + half], flag);
+    }
+    k3_ll::lds_barrier();
   }
   stamp(p, 2);
 
@@ -512,19 +420,18 @@ struct DcpVprojA2aKernel {
     return sizeof(Inbox);
   }
 
-  template <int kSplitK, int kSplits>
+  template <int kSplitK>
   static void launch(const Params& params, DLDevice device) {
     const dim3 grid(kBlocks);
     const dim3 block(kThreads);
     if (params.gate != nullptr) {
-      host::LaunchKernel(grid, block, device)(vproj_a2a_kernel<kSplitK, kSplits, true>, params);
+      host::LaunchKernel(grid, block, device)(vproj_a2a_kernel<kSplitK, true>, params);
     } else {
-      host::LaunchKernel(grid, block, device)(vproj_a2a_kernel<kSplitK, kSplits, false>, params);
+      host::LaunchKernel(grid, block, device)(vproj_a2a_kernel<kSplitK, false>, params);
     }
   }
 
-  // a: [M, 96, 512] bf16 and lse [M, 96] with splits == 1; the attention kernel's fp32 partials
-  //    [M * splits, 96, 512] and [M * splits, 96] otherwise.
+  // a: [M, 96, 512] bf16, lse: [M, 96].
   // split_k: 4 for dsa_bmm96_wvc's order of operations, 1 for torch.bmm's.
   // gate_span: the gate's elements from its first row to its last, rows gate_row_vecs uint4 apart; empty for no gate.
   // The launch stream needs dcp_a2a_hip::kBlocks compute units (the caller's communicator checks its streams).
@@ -541,34 +448,24 @@ struct DcpVprojA2aKernel {
       const tvm::ffi::TensorView stamps,
 #endif
       bool is_lse_base_on_e,
-      int64_t splits,
       int64_t split_k) {
     using namespace host;
-    auto R = SymbolicSize{"R"};
     auto M = SymbolicSize{"M"};
     auto SM = SymbolicSize{"SM"};
     auto SH = SymbolicSize{"SH"};
     auto device = SymbolicDevice{};
     device.set_options<kDLGPU>();
-    if (splits > 1) {
-      TensorMatcher({R, kHeads, kIn})  //
-          .with_dtype<float>()
-          .with_device(device)
-          .ensure_alignment(16)
-          .verify(a);
-    } else {
-      TensorMatcher({R, kHeads, kIn})  //
-          .with_strides({SM, SH, 1})
-          .with_dtype<__hip_bfloat16>()
-          .with_device(device)
-          .ensure_alignment(16)
-          .verify(a);
-    }
+    TensorMatcher({M, kHeads, kIn})  //
+        .with_strides({SM, SH, 1})
+        .with_dtype<__hip_bfloat16>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(a);
     TensorMatcher({kHeads, kColTiles, kKTiles, 4, 16, 8})  //
         .with_dtype<__hip_bfloat16>()
         .with_device(device)
         .verify(w_tiled);
-    TensorMatcher({R, kHeads})  //
+    TensorMatcher({M, kHeads})  //
         .with_dtype<float>()
         .with_device(device)
         .verify(lse);
@@ -582,9 +479,8 @@ struct DcpVprojA2aKernel {
         .with_device(device)
         .verify(epochs);
     const int64_t m = M.unwrap();
-    CHECK_HOST(R.unwrap() == m * splits) << "partials must hold M * splits rows";
-    CHECK_HOST(m > 0 && m <= (split_k == 1 && splits == 1 ? kMaxRows : kMaxSplitRows)) << "too many rows: " << m;
-    CHECK_HOST(splits == 1 || is_lse_base_on_e) << "the merge writes a natural-log LSE";
+    CHECK_HOST(split_k == 1 || split_k == 4) << "split_k must be 1 or 4";
+    CHECK_HOST(m > 0 && m <= (split_k == 1 ? kMaxRows : kMaxSplitKRows)) << "too many rows: " << m;
     const bool has_gate = gate_span.size(0) > 0;
     if (has_gate) {
       constexpr int64_t kRowVecs = kLocalHeads * kDim / 8;
@@ -596,8 +492,7 @@ struct DcpVprojA2aKernel {
     CHECK_HOST(communicator->world_size_ == kWorld) << "needs 8 ranks";
 
     Params params{
-        .a = splits > 1 ? nullptr : static_cast<const __hip_bfloat16*>(a.data_ptr()),
-        .partials = splits > 1 ? static_cast<const float*>(a.data_ptr()) : nullptr,
+        .a = static_cast<const __hip_bfloat16*>(a.data_ptr()),
         .w_tiled = static_cast<const __hip_bfloat16*>(w_tiled.data_ptr()),
         .lse = static_cast<const float*>(lse.data_ptr()),
         .out = static_cast<uint2*>(out.data_ptr()),
@@ -605,8 +500,8 @@ struct DcpVprojA2aKernel {
         .gate_stride = 2 * gate_row_vecs,
         .inbox = {},
         .epochs = static_cast<int32_t*>(epochs.data_ptr()),
-        .stride_a_m = splits > 1 ? 0 : SM.unwrap(),
-        .stride_a_h = splits > 1 ? 0 : SH.unwrap(),
+        .stride_a_m = SM.unwrap(),
+        .stride_a_h = SH.unwrap(),
         .m = static_cast<int32_t>(m),
         .rank = communicator->rank_,
         .base_e = is_lse_base_on_e,
@@ -619,22 +514,7 @@ struct DcpVprojA2aKernel {
           reinterpret_cast<Inbox*>(reinterpret_cast<char*>(communicator->sg_.signals[i]) + sizeof(aiter::Signal));
     }
     const DLDevice dev = device.unwrap();
-    CHECK_HOST(split_k == 1 || split_k == 4) << "split_k must be 1 or 4";
-    const auto go = [&]<int kSplits>() {
-      split_k == 1 ? launch<1, kSplits>(params, dev) : launch<4, kSplits>(params, dev);
-    };
-    switch (splits) {
-      case 1:
-        return go.template operator()<1>();
-      case 2:
-        return go.template operator()<2>();
-      case 4:
-        return go.template operator()<4>();
-      case 8:
-        return go.template operator()<8>();
-      default:
-        CHECK_HOST(false) << "splits must be 1, 2, 4 or 8, got " << splits;
-    }
+    split_k == 1 ? launch<1>(params, dev) : launch<4>(params, dev);
   }
 };
 

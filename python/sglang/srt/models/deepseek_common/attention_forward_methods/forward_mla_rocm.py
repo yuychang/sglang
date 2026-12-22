@@ -14,6 +14,10 @@ from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
+from sglang.kernels.ops.communication.dcp_vproj_a2a_hip import (
+    can_use_dcp_vproj_a2a,
+    dcp_vproj_a2a_hip,
+)
 from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
@@ -24,6 +28,7 @@ from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.attention.dsa import dsa_fused_front_hip
 from sglang.srt.layers.attention.dsa.dcp_a2a_comm_hip import (
     dcp_a2a_lse_reduce_or_fallback_hip,
+    get_active_dcp_ll_comm,
 )
 from sglang.srt.layers.dcp import (
     all_gather_kv_cache_for_mla_extend,
@@ -1414,15 +1419,19 @@ class DeepseekMLARocmForwardMixin:
                     # partial output, so V-project every group head first and
                     # exchange v_head_dim instead of kv_lora_rank per head.
                     output_gate = self._consume_dcp_fused_output_gate()
-                    attn_bmm_output = dcp_a2a_lse_reduce_or_fallback_hip(
-                        self._dcp_project_partials(attn_output),
-                        lse.contiguous(),
-                        get_parallel().dcp_group,
-                        is_lse_base_on_e=is_lse_base_on_e,
-                        comm_backend=dcp_comm_backend,
-                        output_gate=output_gate,
-                    ).flatten(1, 2)
-                    output, _ = self.o_proj(attn_bmm_output)
+                    attn_bmm_output = self._dcp_fused_project_merge(
+                        attn_output, lse, is_lse_base_on_e, output_gate
+                    )
+                    if attn_bmm_output is None:
+                        attn_bmm_output = dcp_a2a_lse_reduce_or_fallback_hip(
+                            self._dcp_project_partials(attn_output),
+                            lse.contiguous(),
+                            get_parallel().dcp_group,
+                            is_lse_base_on_e=is_lse_base_on_e,
+                            comm_backend=dcp_comm_backend,
+                            output_gate=output_gate,
+                        )
+                    output, _ = self.o_proj(attn_bmm_output.flatten(1, 2))
                     if self.next_skip_topk is None:
                         return output
                     if not self.next_skip_topk:
@@ -1655,6 +1664,35 @@ class DeepseekMLARocmForwardMixin:
             attn_output.transpose(0, 1), self.w_vc_qrep, out=projected.transpose(0, 1)
         )
         return projected
+
+    def _dcp_fused_project_merge(
+        self: DeepseekV2AttentionMLA,
+        attn_output: torch.Tensor,
+        lse: torch.Tensor,
+        is_lse_base_on_e: bool,
+        output_gate: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        """_dcp_project_partials, the LSE exchange and the gate in one launch, or None where it does not apply.
+
+        Every condition is the same on every rank: a rank that took the other route would leave its peers waiting."""
+        parallel = get_parallel()
+        if parallel.dcp_comm_backend != "a2a" or is_in_tc_piecewise_cuda_graph():
+            return None
+        ll_comm = get_active_dcp_ll_comm(parallel.dcp_group)
+        if ll_comm is None or ll_comm.vproj is None:
+            return None
+        w_vc_tiled = self._get_dcp_bmm96_weight("_w_vc_qrep_tiled", self.w_vc_qrep)
+        if not can_use_dcp_vproj_a2a(attn_output, lse, w_vc_tiled):
+            return None
+        return dcp_vproj_a2a_hip(
+            attn_output,
+            lse,
+            w_vc_tiled,
+            ll_comm,
+            ll_comm.vproj,
+            is_lse_base_on_e=is_lse_base_on_e,
+            output_gate=output_gate,
+        )
 
     def _dcp_lse_base_on_e(self: DeepseekV2AttentionMLA, asm_q8: bool) -> bool:
         # The asm owned attention returns a natural-log LSE.
