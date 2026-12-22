@@ -104,6 +104,7 @@ from sglang.srt.layers.attention.dsa.kpool_plan import (
     KPoolExtendPlan,
     KPoolWritePlan,
 )
+from sglang.srt.layers.attention.dsa.pre_o_proj import PreOProj
 from sglang.srt.layers.attention.dsa.prims_ts import (
     PrimsTSSparseMLA,
     check_prims_ts_sparse_mla_support,
@@ -3201,6 +3202,15 @@ class DeepseekSparseAttnBackend(
                 return dsa_backend_hip.forward_triton_dcp_partial(
                     self, q_nope, q_rope, kv_cache, page_table_1, layer
                 )
+            # A monokernel plugin's attention, set on the layer for one forward: o_proj's
+            # input, or None for a shape it does not take.
+            plugin_attention = layer.__dict__.get("_mono_sparse")
+            if plugin_attention is not None:
+                core = plugin_attention(
+                    q_nope=q_nope, q_rope=q_rope, kv=kv_cache, slots=page_table_1
+                )
+                if core is not None:
+                    return PreOProj(core=core)
             from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
                 triton_sparse_mla_fwd,
             )

@@ -17,6 +17,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.layers.attention.dsa.pre_o_proj import PreOProj
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_common.attention_forward_methods import (
@@ -204,6 +205,39 @@ class TestIndexerFrontMlaRows(CustomTestCase):
                     mla_rows=rows,
                 )
             self.assertEqual(attn.attn_mqa.save_kv_cache, not stored)
+
+
+class TestPluginAttentionUpToOProj(CustomTestCase):
+    def test_core_hands_it_to_o_proj_without_absorbing_v_again(self):
+        """A monokernel's attention arrives with V absorbed. Absorbed twice it would keep
+        its shape at v_head_dim == kv_lora_rank and only the numbers would be wrong."""
+        done = PreOProj(core=torch.randn(2, 128))
+        given = []
+        attn = _RocmAttn(
+            current_attention_backend="dsa",
+            rotary_emb=None,
+            attn_mqa=lambda *args, **kwargs: done,
+            save_kv_cache=True,
+            next_skip_topk=None,
+            o_proj=lambda x: (given.append(x) or "output", None),
+            _skip_rope_for_dsa_tilelang_fused=lambda: False,
+            is_dcp_mla_decode_phase=lambda forward_batch: False,
+        )
+        with mock.patch.object(forward_mla_rocm, "rocm_absorb_v_bmm") as absorb:
+            output = attn.forward_absorb_rocm_core(
+                torch.empty(2, 1, 64),
+                torch.empty(2, 1, 64),
+                torch.empty(2, 1, 512),
+                torch.empty(2, 1, 512),
+                _batch(ForwardMode.TARGET_VERIFY),
+                None,
+                torch.zeros(2, dtype=torch.int64),
+                torch.zeros(2, 2048, dtype=torch.int32),
+                None,
+            )
+        absorb.assert_not_called()
+        self.assertEqual(output, "output")
+        self.assertIs(given[0], done)
 
 
 class TestPrepareHandsTheRowsToTheFrontAndCore(CustomTestCase):

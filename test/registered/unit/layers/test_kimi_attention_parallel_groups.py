@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 import torch
 import torch.nn.functional as F
 
+from sglang.srt.layers.attention.dsa.pre_o_proj import PreOProj
 from sglang.srt.layers.dp_attention import initialize_dp_attention_flags
 from sglang.srt.layers.linear import QKVParallelLinear, RowParallelLinear
 from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention, KimiK3MLAAttention
@@ -129,6 +130,22 @@ class TestKimiAttentionParallelGroups(CustomTestCase):
     def setUp(self):
         reset_context()
         self.addCleanup(reset_context)
+
+    def test_a_gated_plugin_core_is_not_gated_again(self):
+        """A monokernel's attention hands o_proj an input that is gated already; the layer's
+        pending gate must be dropped, not applied, and not left for the next forward."""
+        server = ServerArgs(model_path="dummy", device="cpu")
+        publish(server, role="test", ranks=SpawnRanks(world_rank=0))
+        initialize_dp_attention_flags(server)
+        module, _ = build_kimi("mla", True)
+        core = torch.randn(2, module.o_proj.weight.shape[1])
+        module._gate_hidden_states = torch.randn(2, 32)
+        module._return_pre_o_proj = True
+        with patch.object(module, "_compute_output_gate") as gate:
+            module.o_proj.forward(PreOProj(core=core))
+        gate.assert_not_called()
+        self.assertIs(module._pre_o_proj_out, core)
+        self.assertIsNone(module._gate_hidden_states)
 
     def test_projection_reload_math_and_policy(self):
         for dp in (1, 2):

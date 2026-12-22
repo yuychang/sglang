@@ -25,6 +25,7 @@ from sglang.srt.layers.attention.dsa import dsa_fused_front_hip
 from sglang.srt.layers.attention.dsa.dcp_a2a_comm_hip import (
     dcp_a2a_lse_reduce_or_fallback_hip,
 )
+from sglang.srt.layers.attention.dsa.pre_o_proj import PreOProj
 from sglang.srt.layers.dcp import (
     all_gather_kv_cache_for_mla_extend,
     all_gather_q_for_mla_decode,
@@ -1391,6 +1392,12 @@ class DeepseekMLARocmForwardMixin:
                 save_kv_cache=save_kv_cache,
                 **(dict(topk_indices=topk_indices) if topk_indices is not None else {}),
             )
+
+        if isinstance(attn_output, PreOProj):
+            output, _ = self.o_proj(attn_output)
+            if self.next_skip_topk is None:
+                return output
+            return output, topk_indices if self.next_skip_topk else None
 
         # correct attn_output with respect to lse from other ranks
         if self.is_dcp_mla_decode_phase(forward_batch):
