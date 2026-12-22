@@ -2266,6 +2266,9 @@ class Envs:
     SGLANG_PATCH_TOKENIZER = EnvBool(True)
     # Group replies by tokenizer worker; disable for per-request delivery.
     SGLANG_BATCH_TOKENIZER_OUTPUTS = EnvBool(True)
+    # Keep the token ids of a Kimi-K3 chat's segments across requests, so a turn encodes only
+    # what is new (entrypoints/openai/segment_id_cache.py).
+    SGLANG_ENABLE_KIMI_K3_SEGMENT_ID_CACHE = EnvBool(False)
     # Encode long rendered chat prompts as chunks on the tokenizers thread pool.
     SGLANG_PARALLEL_PROMPT_ENCODE = EnvBool(True)
     # Shorter prompts use the single-call encode; below this the gain is eaten
