@@ -1111,8 +1111,14 @@ def fp4_topk_paged(
 
 
 def fp4_dcp_gather_index_k(
-    layer_id: int, metadata, block_tables: torch.Tensor, seq_lens_cpu: torch.Tensor
+    layer_id: int,
+    metadata,
+    block_tables: torch.Tensor,
+    seq_lens_cpu: torch.Tensor,
+    stage: bool = True,
 ):
+    """Every DCP rank's MXFP4 keys: staged into pages for the dense scorer, or with
+    stage=False the gathered [keys, 68] rows prefill_filter_topk_fp4 reads."""
     from sglang.kernels.ops.attention.dsa import fp4_index_hip
     from sglang.srt.layers.attention.dsa.dsa_dcp_sharded_hip import (
         dcp_gather_plans,
@@ -1141,9 +1147,10 @@ def fp4_dcp_gather_index_k(
         int(local_lens_cpu.sum()),
         max(int(local_lens_cpu.max()), 1),
     )
-    return fp4_index_hip.stage_fp4_index_k_rows(
-        dcp_gather_request_rows(rows, seq_lens_cpu, plans=dcp_gather_plans(metadata))
+    gathered = dcp_gather_request_rows(
+        rows, seq_lens_cpu, plans=dcp_gather_plans(metadata)
     )
+    return fp4_index_hip.stage_fp4_index_k_rows(gathered) if stage else gathered
 
 
 def fp4_logits_plans(metadata) -> Optional[dict]:
@@ -1256,6 +1263,9 @@ _FILTER_TOPK_MIN_KEYS = 16384
 # from ~64K keys, not 49K; 1088 rows from ~20K)
 _FILTER_TOPK_MIN_SCORES = 26 << 20
 _FILTER_TOPK_MIN_SCORES_FROM_1K_ROWS = 20 << 20
+# Rows of an MXFP4 prefill that see this many keys on average take the filter. AMD's cutoff
+# (sgl-project/sglang k3.1-amd-agentX); not measured on this stack.
+_FP4_FILTER_TOPK_MIN_KEYS = 6144
 
 
 def _filter_topk_supported(indexer) -> bool:
@@ -1313,6 +1323,43 @@ def filter_topk_usable(indexer, metadata, forward_batch, rows: int, n_kv: int) -
     )
 
 
+def fp4_filter_topk_usable(indexer, metadata, forward_batch) -> bool:
+    """Whether a DCP prefill's ragged top-k over MXFP4 index keys comes from
+    prefill_filter_topk_fp4_hip. Decided before the keys are gathered: the filter reads
+    them unstaged."""
+    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+
+    if not (
+        envs.SGLANG_ROCM_DSA_FP4_FILTER_TOPK.get()
+        and envs.SGLANG_DSA_FUSE_TOPK.get()
+        and _is_gfx95
+        and indexer.fp4_index_k
+        and getattr(metadata, "dcp_size", 1) > 1
+        and indexer.n_heads == filter_hip.NUM_HEADS
+        and indexer.head_dim == filter_hip.HEAD_DIM
+        and indexer.index_topk == filter_hip.TOPK
+        and indexer.num_init_tokens == 0
+        and indexer.num_local_tokens == 0
+        and metadata.topk_backend.is_sgl_kernel()
+        and not metadata.force_unfused_topk
+        and metadata.topk_transform_method == TopkTransformMethod.RAGGED
+        and metadata.attn_metadata.topk_indices_offset is not None
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    seq_lens = forward_batch.seq_lens_cpu.tolist()
+    extend_lens = [int(e) for e in forward_batch.extend_seq_lens_cpu]
+    rows = sum(extend_lens)
+    pairs = sum(e * (s - e // 2) for s, e in zip(seq_lens, extend_lens))
+    return (
+        rows > 0
+        and sum(seq_lens) <= filter_hip.MAX_KEYS
+        and pairs >= rows * _FP4_FILTER_TOPK_MIN_KEYS
+    )
+
+
 def filter_topk_max_rows(budget_bytes: int, n_kv: int, rows: int) -> int:
     """Rows per filter_topk call within the dense logits' memory budget. The filter
     holds no [rows, keys] logits, so its chunks are far larger than the dense path's
@@ -1333,7 +1380,18 @@ def filter_topk(
     offsets: torch.Tensor,
     out: torch.Tensor,
 ) -> None:
-    """Write the rows' ragged top-k to ``out`` (see filter_topk_usable)."""
+    """Write the rows' ragged top-k to ``out`` (see filter_topk_usable and
+    fp4_filter_topk_usable; ``kv_fp8`` holds the MXFP4 rows for the latter)."""
+    if indexer.fp4_index_k:
+        from sglang.kernels.ops.attention.dsa.prefill_filter_topk_fp4_hip import (
+            prefill_filter_topk_fp4,
+        )
+
+        prefill_filter_topk_fp4(
+            q, weights, indexer.softmax_scale, kv_fp8, ks, ke, indexer.index_topk, out,
+            offsets,
+        )  # fmt: skip
+        return
     from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
 
     kv, scale = kv_fp8

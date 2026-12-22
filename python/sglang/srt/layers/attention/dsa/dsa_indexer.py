@@ -2077,10 +2077,18 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         indexer_seq_lens_cpu = metadata.get_indexer_seq_len_cpu()
         seq_len_sum = torch.sum(indexer_seq_lens_cpu).item()
         max_seq_len = torch.max(indexer_seq_lens_cpu).item()
+        fp4_filter_topk = self.fp4_index_k and dsa_indexer_hip.fp4_filter_topk_usable(
+            self, metadata, forward_batch
+        )
         if self.fp4_index_k:
-            # MXFP4 keys of every DCP rank, staged into pages, in kv_fp8's place
+            # MXFP4 keys of every DCP rank in kv_fp8's place: staged into pages, or the
+            # gathered rows when the filter top-k takes the batch
             kv_fp8 = dsa_indexer_hip.fp4_dcp_gather_index_k(
-                layer_id, metadata, block_tables, indexer_seq_lens_cpu
+                layer_id,
+                metadata,
+                block_tables,
+                indexer_seq_lens_cpu,
+                stage=not fp4_filter_topk,
             )
         elif dsa_shards_index_k():
             k_fp8, k_scale = self._dcp_gather_index_k(
@@ -2108,7 +2116,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         seq_lens_expanded = metadata.get_seqlens_expanded()
         token_to_batch_idx = metadata.get_token_to_batch_idx()
         q_offset = ks.shape[0]
-        k_offset = kv_fp8.num_keys if self.fp4_index_k else k_fp8.shape[0]
+        if fp4_filter_topk:
+            k_offset = kv_fp8.shape[0]
+        else:
+            k_offset = kv_fp8.num_keys if self.fp4_index_k else k_fp8.shape[0]
         if self.linear_gate is not None:
             # Once, before K-axis chunking.
             q_fp8, weights = self._select_flashindexer_heads(q_fp8, weights, x)
@@ -2258,7 +2269,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 )
             dst_base = row_lo
 
-        filter_topk = (
+        filter_topk = fp4_filter_topk or (
             _is_gfx95_supported
             and global_topk_offset is not None
             and dst.is_contiguous()
@@ -2268,7 +2279,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         )
         if filter_topk and need_chunk:
             max_rows = dsa_indexer_hip.filter_topk_max_rows(
-                int(logits_budget_bytes), kv_fp8[0].shape[0], row_hi - row_lo
+                int(logits_budget_bytes), k_offset, row_hi - row_lo
             )
         start = row_lo
         while start < row_hi:

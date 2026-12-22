@@ -337,3 +337,124 @@ def test_launchers_take_max_keys():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+# e2m1 code -> value; bit 3 is the sign
+_E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+_FP4_WEIGHT_SCALE = 128**-0.5
+
+
+def _fp4_inputs(rows: int, keys: int, seed: int, distinct_keys: int = 0):
+    """Random MXFP4 queries [rows, 32 heads] and 68-byte keys, signed bf16 head weights."""
+    from sglang.kernels.ops.attention.dsa.fp4_index_hip import Fp4IndexQuery
+
+    gen = torch.Generator().manual_seed(seed)
+    u8 = dict(dtype=torch.uint8, generator=gen)
+    num = distinct_keys or keys
+    kv = torch.cat(
+        [torch.randint(0, 256, (num, 64), **u8), torch.randint(120, 126, (num, 4), **u8)],
+        dim=1,
+    )
+    if distinct_keys:
+        kv = kv[torch.arange(keys) % distinct_keys]
+    payload = torch.randint(0, 256, (rows, 32, 64), **u8)
+    scale = torch.randint(120, 126, (rows, 1, 4, 16, 4), **u8)
+    weights = (torch.randn(rows, 32, generator=gen) * 0.05).bfloat16()
+    query = Fp4IndexQuery(payload.cuda(), scale.cuda())
+    return query, weights.cuda(), kv.cuda().contiguous()
+
+
+def _fp4_values(codes, exps):
+    lut = torch.tensor(_E2M1 + [-v for v in _E2M1], dtype=torch.float64, device="cuda")
+    nibbles = torch.stack([codes.long() & 15, codes.long() >> 4], -1).flatten(-2)
+    scale = torch.exp2(exps.double() - 127).repeat_interleave(32, -1)
+    return lut[nibbles] * scale
+
+
+def _fp4_reference_scores(query, weights, kv):
+    """fp64 scores of every (row, key) pair from the decoded MXFP4 values."""
+    heads = torch.arange(32, device="cuda")
+    q_exps = query.scale[:, 0][:, :, heads % 16, heads // 16].transpose(1, 2)
+    q = _fp4_values(query.payload, q_exps)
+    k = _fp4_values(kv[:, :64], kv[:, 64:])
+    dots = torch.relu(torch.einsum("rhd,kd->rhk", q, k))
+    return torch.einsum("rhk,rh->rk", dots, weights.double()) * _FP4_WEIGHT_SCALE
+
+
+def _run_fp4(query, weights, kv, ks, ke, offsets=None, **kwargs):
+    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_fp4_hip as fp4
+
+    out = torch.full((query.shape[0], TOPK), -7, dtype=torch.int32, device="cuda")
+    fp4.prefill_filter_topk_fp4(
+        query, weights, _FP4_WEIGHT_SCALE, kv, ks, ke, TOPK, out, offsets, **kwargs
+    )
+    return out
+
+
+def _fp4_scores(query, weights, kv, ks, ke):
+    """The scores the filter ranks, and each row's window."""
+    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_fp4_hip as fp4
+
+    scores = fp4.score_all_fp4(query, weights, _FP4_WEIGHT_SCALE, kv, ks, ke)
+    scores = scores[:, : kv.shape[0]]
+    col = torch.arange(kv.shape[0], device="cuda")[None, :]
+    return scores, (col >= ks[:, None]) & (col < ke[:, None])
+
+
+@pytest.mark.parametrize("shape", ["causal", "two-requests"])
+def test_fp4_scores_match_the_decoded_values(shape):
+    """Head, chunk or scale mix-ups in the 68-byte key and MXFP4 query layouts change the
+    scores; nothing is scored outside a row's window."""
+    rows, keys = 67, 3001
+    query, weights, kv = _fp4_inputs(rows, keys, seed=21)
+    ks, ke = _windows(rows, keys, shape)
+    scores, window = _fp4_scores(query, weights, kv, ks, ke)
+    ref = _fp4_reference_scores(query, weights, kv)
+    # signed weights cancel: bound the error by the row's largest score
+    tol = 1e-5 * ref.abs().amax(1, keepdim=True)
+    assert bool(((scores.double() - ref).abs() <= tol)[window].all())
+    assert bool(scores[~window].isnan().all())
+
+
+@pytest.mark.parametrize("shape", ["causal", "two-requests"])
+@pytest.mark.parametrize(
+    "rows,keys", [(301, 40000), (64, 150001), (1536, 20011), (9, 2600)]
+)
+def test_fp4_selects_the_exact_topk(shape, rows, keys):
+    """The positions of each row's 2048 largest scores, equal scores by lowest position,
+    plus the row's output offset."""
+    query, weights, kv = _fp4_inputs(rows, keys, seed=rows)
+    ks, ke = _windows(rows, keys, shape)
+    scores, window = _fp4_scores(query, weights, kv, ks, ke)
+    want, ranked = _reference(scores, window, ks)
+    want = torch.where(ranked[:, :TOPK] == float("-inf"), -1, want)
+    offsets = (torch.arange(rows, dtype=torch.int32) * 5 + 11).cuda()
+    out = _run_fp4(query, weights, kv, ks, ke, offsets)
+    got = torch.where(out < 0, out, out - offsets[:, None])
+    assert torch.equal(got.long().sort(dim=1).values, want.sort(dim=1).values)
+
+
+@pytest.mark.parametrize("distinct_keys", [1, 4096])
+def test_fp4_tied_scores_resolve_to_the_lowest_positions(distinct_keys):
+    """Repeated keys put the k-th place inside a run of equal scores; one distinct key
+    overflows every slab, so the select redoes the row."""
+    rows, keys = 40, 65536
+    query, weights, kv = _fp4_inputs(rows, keys, seed=23, distinct_keys=distinct_keys)
+    ks, ke = _windows(rows, keys, "causal")
+    scores, window = _fp4_scores(query, weights, kv, ks, ke)
+    want, _ = _reference(scores, window, ks)
+    out = _run_fp4(query, weights, kv, ks, ke)
+    assert torch.equal(out.long().sort(dim=1).values, want.sort(dim=1).values)
+
+
+@pytest.mark.parametrize("sigmas", [-60.0, 60.0])
+def test_fp4_rows_a_bad_threshold_fails_are_repaired(sigmas):
+    """A threshold far too high leaves too few candidates and one far too low too many:
+    the row is redone and the answer does not change."""
+    rows, keys = 70, 90011
+    query, weights, kv = _fp4_inputs(rows, keys, seed=29)
+    ks, ke = _windows(rows, keys, "two-requests")
+    scores, window = _fp4_scores(query, weights, kv, ks, ke)
+    want, _ = _reference(scores, window, ks)
+    out = _run_fp4(query, weights, kv, ks, ke, sigmas=sigmas)
+    assert torch.equal(out.long().sort(dim=1).values, want.sort(dim=1).values)

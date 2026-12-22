@@ -2646,6 +2646,8 @@ class Envs:
     # DSA backend (GLM 5 and DeepSeek V3.2)
     # ===================================================================
     SGLANG_DSA_FUSE_TOPK = EnvBool(True)
+    # gfx950 DCP prefill over MXFP4 index keys: filter top-k (prefill_filter_topk_fp4_hip), no logits matrix
+    SGLANG_ROCM_DSA_FP4_FILTER_TOPK = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK = EnvStr(None)
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
