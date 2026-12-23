@@ -161,6 +161,11 @@ class MonoSpec(msgspec.Struct, frozen=True):
     load_tensor: Optional[
         Callable[[dict, torch.nn.Module, str, torch.Tensor], None]
     ] = None
+    # (weight, scale, gate_up) -> both as the expert kernels read them; stands in for
+    # AITER's gate/up-interleaved preshuffle of MXFP4 experts, with the same bytes
+    expert_layout: Optional[
+        Callable[[torch.Tensor, torch.Tensor, bool], tuple[torch.Tensor, torch.Tensor]]
+    ] = None
     # (model) -> tokens per request when different from the target, e.g. draft blocks
     tokens_per_request: Optional[Callable[[torch.nn.Module], int]] = None
     # per-step metadata the forward never reads; backends skip it on routed steps

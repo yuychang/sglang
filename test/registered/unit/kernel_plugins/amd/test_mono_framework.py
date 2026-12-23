@@ -352,6 +352,33 @@ class TestMonokernelFramework(CustomTestCase):
         with patch.object(binding, "_backend", return_value=None):
             self.assertIs(iterator(model=model, weights=weights), weights)
 
+    def test_the_weights_iterator_gives_mxfp4_experts_the_specs_layout(self):
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+        from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+        def layout(weight, scale, gate_up):
+            return weight, scale
+
+        def experts(method):
+            layer = FusedMoE.__new__(FusedMoE)
+            torch.nn.Module.__init__(layer)
+            layer.quant_method = method
+            return layer
+
+        model, other = torch.nn.Module(), object()
+        model.config = SimpleNamespace(architectures=[ARCH])
+        model.mxfp4 = experts(Mxfp4MoEMethod.__new__(Mxfp4MoEMethod))
+        model.other = experts(other)
+        for spec, want in ((SPEC, None), (replace(SPEC, expert_layout=layout), layout)):
+            with (
+                patch.object(binding, "_backend", return_value=BACKEND),
+                patch.object(binding, "device_isa", return_value="gfx950"),
+                patch.object(binding, "find_spec", return_value=(spec, "")),
+            ):
+                list(binding.monokernel_weights_iterator(model=model, weights=[]))
+            self.assertIs(model.mxfp4.quant_method.expert_layout, want)
+            self.assertIs(model.other.quant_method, other)
+
     def test_a_load_path_that_skips_the_observer_is_refused(self):
         # the layered, dummy and remote loaders never call monokernel_weights_iterator:
         # the spec would build without its weight copies

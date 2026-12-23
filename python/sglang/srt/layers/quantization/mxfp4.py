@@ -20,7 +20,7 @@ from __future__ import annotations
 import os
 from dataclasses import replace
 from functools import lru_cache
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
 from torch.nn.parameter import Parameter
@@ -431,6 +431,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     # __init__ (e.g. via __new__ in tests) on the upstream paths.
     use_deepgemm_mxfp4_w4a16_valu = False
     use_deepgemm_mxfp4_w4a16_mma = False
+    # a monokernel plugin's MonoSpec.expert_layout
+    expert_layout: Optional[Callable] = None
 
     def __init__(
         self,
@@ -1257,7 +1259,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 and envs.SGLANG_USE_AITER_MOE_GU_ITLV.get()
                 and gate_up_interleaved
             )
-            if use_aiter_gu_interleave:
+            if use_aiter_gu_interleave and self.expert_layout is not None:
+                layer.w13_weight.data, shuffled_w13_scale = self.expert_layout(
+                    layer.w13_weight.data, layer.w13_weight_scale.data, True
+                )
+                layer.w2_weight.data, shuffled_w2_scale = self.expert_layout(
+                    layer.w2_weight.data, layer.w2_weight_scale.data, False
+                )
+            elif use_aiter_gu_interleave:
                 layer.w13_weight.data = shuffle_weight_a16w4(layer.w13_weight, 16, True)
                 shuffled_w13_scale = shuffle_scale_a16w4(
                     layer.w13_weight_scale.view(-1, layer.w13_weight_scale.shape[-1]),
