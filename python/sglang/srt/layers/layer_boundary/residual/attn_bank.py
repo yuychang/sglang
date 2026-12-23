@@ -14,7 +14,7 @@
 """A residual read that aggregates a bank of snapshots of itself."""
 
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import torch
 
@@ -116,6 +116,10 @@ class AttnBankState:
     reads_slices: bool = False
     # K3's row-sharded FFN read on gfx950, or None.
     ffn_row_shard: Optional["attn_bank_hip.RowShardRead"] = None
+    # On gfx950, takes this rank's rows of an attention input read on row shards
+    # (and the batch's token count) for an attention that runs on them; False or
+    # None leaves them to the gather.
+    keep_attn_rows: Optional[Callable[[torch.Tensor, int], bool]] = None
 
     def _aggregate(
         self, contribution, residual, norm, *, score_proj, score_norm, write
@@ -149,7 +153,9 @@ class AttnBankState:
             write=self.writes_block,
         )
         if _is_gfx95 and not self.reads_slices:
-            normed = attn_bank_hip.gather_stream_read(self.bank.require(), normed)
+            normed = attn_bank_hip.gather_stream_read(
+                self.bank.require(), normed, self.keep_attn_rows
+            )
         return normed, None if self.writes_block else residual
 
     def update_and_read_ffn_input(self, contribution, residual, norm):

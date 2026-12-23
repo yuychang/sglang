@@ -7,7 +7,7 @@ disabled.
 
 from __future__ import annotations
 
-from functools import cache, cached_property
+from functools import cache, cached_property, partial
 from typing import TYPE_CHECKING, Callable, Optional
 
 import msgspec
@@ -51,6 +51,7 @@ if _is_gfx95:
     from sglang.srt.layers import attn_residual_hip
     from sglang.srt.layers.layer_boundary.residual.attn_bank_hip import (
         RowShardRead,
+        gather_row_shards,
         row_shard,
     )
 # Up to this many rows the column tail's slice comes from split-K partials (faster than the
@@ -452,7 +453,6 @@ class KimiK3MoEHip:
         )
         router_logits, routed_input = torch.split(fused, moe._front_sizes[1:], dim=-1)
         topk_output = moe.topk(normed, router_logits)
-        top_k = topk_output.topk_ids.shape[1]
         # ids ride bit-cast beside the weights
         topk = torch.cat(
             [
@@ -468,21 +468,22 @@ class KimiK3MoEHip:
         widths = (a.shape[1], a_scale.shape[1], topk_bytes.shape[1])
         packed = torch.cat([a, a_scale, topk_bytes], dim=-1)
         packed_all = packed.new_empty(moe.tp_size * packed.shape[0], packed.shape[1])
-        # behind the normed gather on the side stream
+        if side_stream is not None:
+            # joins the normed gather; the packed one stays in flight under the
+            # shared experts, and forward_row_front joins it
+            torch.cuda.current_stream().wait_stream(side_stream)
         _run_on_side_stream(
             side_stream,
             lambda: tp_group.all_gather_into_tensor(
                 packed_all.view(torch.bfloat16), packed.view(torch.bfloat16)
             ),
         )
-        if side_stream is not None:
-            torch.cuda.current_stream().wait_stream(side_stream)
-        a_all, scale_all, topk_all = packed_all[:num_tokens].split(widths, dim=-1)
-        topk_all = topk_all.contiguous().view(torch.float32)
+        # packed is that gather's input: it must outlive the join
         self.row_front_out = (
-            (a_all.contiguous(), scale_all.contiguous()),
-            topk_all[:, :top_k].contiguous().view(torch.int32),
-            topk_all[:, top_k:].contiguous(),
+            packed,
+            packed_all,
+            widths,
+            num_tokens,
             normed,
             normed_all,
         )
@@ -491,14 +492,14 @@ class KimiK3MoEHip:
     def forward_row_front(self, prefix_sum: torch.Tensor) -> torch.Tensor:
         """The routed experts on what shard_front gathered and the latent
         reduce-scatter (on the side stream in eager batches), then the row-sharded
-        tail. The shared experts run TP-sharded on every gathered row first, their
-        reduce-scatter on the side stream under the routed experts."""
+        tail. The shared experts run TP-sharded on every gathered row first, under
+        shard_front's packed gather, their reduce-scatter on the side stream under
+        the routed experts."""
         from sglang.srt.models.kimi_k3 import _k3_bf16_gemm
 
         moe = self.moe
-        a_mx, topk_ids, topk_weights, normed, normed_all = self.row_front_out
+        packed, packed_all, widths, num_tokens, normed, normed_all = self.row_front_out
         self.row_front_out = None
-        num_tokens = a_mx[0].shape[0]
         rows = normed.shape[0]
         tp_group = get_parallel().tp_group
         side_stream = _eager_side_stream()
@@ -512,10 +513,20 @@ class KimiK3MoEHip:
             moe.shared_experts.act_fn(gate_up),
             moe.shared_experts.down_proj.weight,
         )
+        if side_stream is not None:
+            # the packed gather
+            torch.cuda.current_stream().wait_stream(side_stream)
+        del packed
         shared = shared_rows.new_empty(rows, shared_rows.shape[1])
         _run_on_side_stream(
             side_stream, lambda: tp_group.reduce_scatter_tensor(shared, shared_rows)
         )
+        a_all, scale_all, topk_all = packed_all[:num_tokens].split(widths, dim=-1)
+        topk_all = topk_all.contiguous().view(torch.float32)
+        top_k = topk_all.shape[1] // 2
+        a_mx = (a_all.contiguous(), scale_all.contiguous())
+        topk_ids = topk_all[:, :top_k].contiguous().view(torch.int32)
+        topk_weights = topk_all[:, top_k:].contiguous()
         latent_rows = normed.new_empty(rows * moe.tp_size, moe.moe_hidden_size)
         # bf16 rows of the latent's shape; the experts read a_mx instead
         latent_shape = normed.new_empty(1, 1).expand(num_tokens, moe.moe_hidden_size)
@@ -752,8 +763,82 @@ def row_shard_bank_hooks_hip(layer) -> dict:
             o_proj, tp_size=get_parallel().attn_tp_size, row_shards=row_shards
         )
     return dict(
-        ffn_row_shard=RowShardRead(row_shards, shard_front=layer.mlp._hip.shard_front)
+        ffn_row_shard=RowShardRead(
+            row_shards,
+            shard_front=layer.mlp._hip.shard_front,
+            completed_rows=lambda: layer.__dict__.pop("_completed_rows", None),
+        ),
+        keep_attn_rows=partial(_keep_attn_rows, layer),
     )
+
+
+def _rows_plugin(layer, num_tokens: int, method: str):
+    """``method`` of the monokernel plugin (``_mono_rows``) that completes this eager
+    batch's attention output on row shards, or None: no plugin, one without that
+    method, or a batch it or the FFN read does not take."""
+    plugin = layer.__dict__.get("_mono_rows")
+    if (
+        plugin is None
+        or not hasattr(plugin, method)
+        or not layer._row_shards(num_tokens)
+        or torch.cuda.is_current_stream_capturing()
+        or is_in_breakable_cuda_graph()
+        or not plugin.takes(num_tokens)
+    ):
+        return None
+    return getattr(plugin, method)
+
+
+def _complete_rows(layer, rows: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    """Leaves the complete ``rows`` of the attention output for the FFN read
+    (``RowShardRead.completed_rows``). Returns a NaN of the output's shape, which that
+    read never looks at."""
+    assert "_completed_rows" not in layer.__dict__, "no FFN read took the last rows"
+    layer.__dict__["_completed_rows"] = rows
+    return rows.new_full((1, 1), float("nan")).expand(num_tokens, rows.shape[1])
+
+
+def _keep_attn_rows(layer, normed: torch.Tensor, num_tokens: int) -> bool:
+    """``AttnBankState.keep_attn_rows``: this rank's rows for ``attend_on_rows``."""
+    if _rows_plugin(layer, num_tokens, "attend") is None:
+        return False
+    layer.__dict__["_attn_rows"] = normed
+    return True
+
+
+def attend_on_rows(layer, hidden_states: torch.Tensor, forward_batch):
+    """(attention input on every row, None), or (the input as it came, the output)
+    of a batch whose whole attention a monokernel plugin runs on this rank's rows.
+    The plugin settles by the batch, the same on every rank, after the read already
+    kept the rows by its token count: a batch it declines is gathered here."""
+    rows = layer.__dict__.pop("_attn_rows", None)
+    num_tokens = hidden_states.shape[0]
+    attend = _rows_plugin(layer, num_tokens, "attend")
+    if attend is None or not layer._mono_rows.takes_batch(forward_batch):
+        if rows is not None:
+            hidden_states = gather_row_shards(rows, num_tokens)
+        return hidden_states, None
+    if rows is None:
+        # a dense layer before this one leaves the stream on every row
+        parallel = get_parallel()
+        start, valid = row_shard(
+            num_tokens, parallel.attn_tp_size, parallel.attn_tp_rank
+        )
+        rows = hidden_states[start : start + valid]
+    return hidden_states, _complete_rows(
+        layer, attend(rows, num_tokens, forward_batch), num_tokens
+    )
+
+
+def attend_completing_rows(layer, hidden_states: torch.Tensor, **kwargs):
+    """The attention of a batch whose o_proj a monokernel plugin (``_mono_rows``)
+    runs on this rank's rows alone, or None."""
+    num_tokens = hidden_states.shape[0]
+    o_proj = _rows_plugin(layer, num_tokens, "o_proj")
+    if o_proj is None:
+        return None
+    core = layer.self_attn.forward_pre_o_proj(hidden_states=hidden_states, **kwargs)
+    return _complete_rows(layer, o_proj(core), num_tokens)
 
 
 def prepare_hip_paths(layer) -> None:

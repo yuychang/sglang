@@ -34,6 +34,10 @@ class RowShardRead:
     # needs, in place of gathering the normed input. Takes the padded rows and
     # the token count; False leaves the gather to the read.
     shard_front: Optional[Callable[[torch.Tensor, int], bool]] = None
+    # The attention output of the batch at hand when a monokernel plugin already
+    # completed it on this rank's padded rows (the last ones may hold anything past
+    # the last token), else None. Taking it clears it.
+    completed_rows: Optional[Callable[[], Optional[torch.Tensor]]] = None
 
 
 def row_shard(num_tokens: int, world: int, rank: int) -> Tuple[int, int]:
@@ -65,16 +69,23 @@ def stream_rows(rows: int, total: int, parallel) -> Optional[slice]:
     return slice(start, start + valid) if rows == valid else None
 
 
-def gather_stream_read(bank: "AttnResidual", normed: torch.Tensor) -> torch.Tensor:
+def gather_stream_read(
+    bank: "AttnResidual",
+    normed: torch.Tensor,
+    keep_rows: Optional[Callable[[torch.Tensor, int], bool]] = None,
+) -> torch.Tensor:
     """An attention read of a stream the MoE tail left on row shards, read there:
-    its normed input gathered onto every row (the residual stays on the shard).
-    Any other read as it is."""
+    its normed input gathered onto every row (the residual stays on the shard), or
+    a NaN of that shape when ``keep_rows`` took this rank's rows for an attention
+    that runs on them. Any other read as it is."""
     total = bank.block_residual.shape[0]
     if (
         not envs.SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_STREAM.get()
         or normed.shape[0] == total
     ):
         return normed
+    if keep_rows is not None and keep_rows(normed, total):
+        return normed.new_full((1, 1), float("nan")).expand(total, normed.shape[1])
     return gather_row_shards(normed, total)
 
 
@@ -123,10 +134,12 @@ def reduce_scatter_rows_and_read_ffn_input(
     world, rank = group.world_size, group.rank_in_group
     padded = -(-num_tokens // world) * world
     rows = padded // world
-    if padded != num_tokens:
-        hidden_states = _padded_rows(hidden_states, padded)
-    reduced = hidden_states.new_empty(rows, hidden_size)
-    group.reduce_scatter_tensor(reduced, hidden_states.contiguous())
+    reduced = read.completed_rows() if read.completed_rows is not None else None
+    if reduced is None:
+        if padded != num_tokens:
+            hidden_states = _padded_rows(hidden_states, padded)
+        reduced = hidden_states.new_empty(rows, hidden_size)
+        group.reduce_scatter_tensor(reduced, hidden_states.contiguous())
     start, valid = row_shard(num_tokens, world, rank)
     if valid == 0:
         # this rank's padded rows all lie past the last token
