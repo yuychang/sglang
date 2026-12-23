@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 import os
 from contextlib import contextmanager
@@ -954,6 +955,34 @@ _VERIFY_TRACK_INDICES: Optional[VerifyTrackIndices] = (
 )
 
 
+@functools.cache
+def _decode_checkpoint_in_reach(
+    *, track_grid: int, context_len: int, max_draft_tokens: int
+) -> bool:
+    """Whether a verify can end a request's step past a multiple of ``track_grid``, where
+    its commit writes a checkpoint: no request grows past ``context_len`` plus the tokens
+    in flight (mamba_lazy_spec_in_window's bound)."""
+    in_reach = context_len + 2 * max_draft_tokens >= track_grid
+    if not in_reach:
+        logger.info(
+            "Verify steps gather no mamba checkpoint slots: a checkpoint is due every "
+            "%d tokens and a request ends by %d.",
+            track_grid,
+            context_len,
+        )
+    return in_reach
+
+
+def _verify_writes_checkpoints(batch: ScheduleBatch) -> bool:
+    if not envs.SGLANG_OPT_SPEC_SKIP_UNREAD_METADATA.get():
+        return True
+    return _decode_checkpoint_in_reach(
+        track_grid=mamba_track_grid(batch.tree_cache.page_size),
+        context_len=batch.model_config.context_len,
+        max_draft_tokens=max_speculative_num_draft_tokens(),
+    )
+
+
 def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
     """Rebuild mamba track indices from reqs before a TARGET_VERIFY forward.
 
@@ -986,7 +1015,10 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
             -1 if req.bidir_prefix_len >= 0 else req.kv.mamba_next_track_idx
             for req in batch.reqs
         ]
-    if track_positions is None and _VERIFY_TRACK_INDICES is not None:
+    if not _verify_writes_checkpoints(batch):
+        # As with the radix cache off: the commit then writes no checkpoint.
+        batch.mamba_track_indices = None
+    elif track_positions is None and _VERIFY_TRACK_INDICES is not None:
         _VERIFY_TRACK_INDICES.set_from_reqs(batch)
     else:
         set_mamba_track_indices_from_reqs(batch, track_positions)
