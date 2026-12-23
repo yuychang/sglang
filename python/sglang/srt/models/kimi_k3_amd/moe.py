@@ -815,6 +815,16 @@ def _ll_comm() -> Optional[LLComm]:
     )
 
 
+def use_ll_comm(model, comm: LLComm) -> None:
+    """Run the all-gather of a KimiK3LinearModel's column tails over ``comm``: a
+    monokernel plugin's own peer memory. Every rank calls it, before any graph is
+    captured."""
+    for layer in model.layers[model.start_layer : model.end_layer]:
+        hip = _moe_hip(layer)
+        if hip is not None and hip.next_attn_read is not None:
+            hip.next_attn_read = msgspec.structs.replace(hip.next_attn_read, comm=comm)
+
+
 def link_column_tails_hip(model) -> None:
     """Hand each stream-writing latent MoE of a KimiK3LinearModel the next layer's
     attention read, which its column-parallel tail's all-gather then runs (gfx950

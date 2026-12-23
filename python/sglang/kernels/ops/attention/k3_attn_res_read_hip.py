@@ -30,16 +30,12 @@ TAIL_LATENT: int = 3584
 
 @cache_once
 def _module() -> Module:
-    from aiter.jit.core import AITER_CSRC_DIR
-
     return load_jit(
         "kimi_k3_attn_res_read",
         cuda_files=["kimi_k3/attn_res/read_hip.cuh"],
         cuda_wrappers=[
             ("run", "k3_attn_res_read::K3AttnResReadKernel::run"),
         ],
-        # AITER's CustomAllreduce, whose meta buffers hold the all-gather scratch
-        extra_include_paths=[f"{AITER_CSRC_DIR}/include"],
         extra_cuda_cflags=["-O3"],
     )
 
@@ -114,7 +110,8 @@ def gather_tail_attn_res_read(
     stream = bank.new_empty((rows, HIDDEN_SIZE))
     out = bank.new_empty((rows, HIDDEN_SIZE))
     _module().run(
-        comm.comm._ptr,
+        comm.scratch,
+        comm.rank,
         prefix if prefix is not None else shared,
         bank,
         cw,
