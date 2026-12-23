@@ -761,6 +761,7 @@ class DeepseekMLARocmForwardMixin:
         # A monokernel plugin that already ran the projection front (fused_qkv_a,
         # the q / kv norms, q_b: ``_mono_pre``) hands its outputs in.
         pre = self.__dict__.get("_mono_pre")
+        plugin = self.__dict__.get("_mono_dsa")
         if self.q_lora_rank is not None and pre is not None:
             q = pre["q"].view(-1, self.num_local_heads, self.qk_head_dim)
             pack_q8_for_asm = self._pack_q8_for_asm(q_replicate_active, q)
@@ -931,7 +932,18 @@ class DeepseekMLARocmForwardMixin:
                     else None
                 )
                 if merged_q_wq is not None:
-                    merged_out = a16w16_linear(q, merged_q_wq)
+                    merged_out = None
+                    if plugin is not None:
+                        # writes wq_b's columns; q_b's and q_nope @ w_kc come with the plugin's top-k
+                        merged_out = plugin.query(
+                            q=q,
+                            weight=merged_q_wq,
+                            w_kc_tiled=self._get_dcp_bmm96_weight(
+                                "_w_kc_qrep_tiled", self.w_kc_qrep
+                            ),
+                        )
+                    if merged_out is None:
+                        merged_out = a16w16_linear(q, merged_q_wq)
                     n_qb = self.q_b_proj_qrep_weight.shape[0]
                     q = merged_out[:, :n_qb].unflatten(
                         -1,
@@ -998,6 +1010,8 @@ class DeepseekMLARocmForwardMixin:
         # draft extend); prefill shapes run faster as the two separate launches.
         # a monokernel plugin that ran q_nope @ w_kc hands q_nope_out in
         pre_qn = pre.get("q_nope_out") if pre is not None else None
+        if pre_qn is None and plugin is not None:
+            pre_qn = plugin.absorbed()
         fuse_bmm_rope_cache = (
             pre_qn is None
             and not q_replicate_active
@@ -1593,33 +1607,47 @@ class DeepseekMLARocmForwardMixin:
             or is_in_tc_piecewise_cuda_graph()
         ):
             return None
-        cached = self.__dict__.get("_q_b_qrep_wq_b_merged")
-        if cached is not None:
-            return None if cached is False else cached
-        if torch.cuda.is_current_stream_capturing():
-            return None
         from sglang.srt.layers.quantization.unquant_hip import a16w16_is_tuned
         from sglang.srt.lora.layers import BaseLayerWithLoRA
 
-        wq_b = self.indexer.wq_b
-        qrep = self.q_b_proj_qrep_weight
+        merged = self.dcp_q_b_wq_b_weight
         if (
-            qrep is None
-            or isinstance(wq_b, BaseLayerWithLoRA)
+            merged is None
+            or isinstance(self.indexer.wq_b, BaseLayerWithLoRA)
             or isinstance(self.q_b_proj, BaseLayerWithLoRA)
-            or wq_b.bias is not None
-            or qrep.dtype != torch.bfloat16
-            or wq_b.weight.dtype != torch.bfloat16
-            or qrep.shape[1] != wq_b.weight.shape[1]
-            or not a16w16_is_tuned(
-                q_lora.shape[0], qrep.shape[0] + wq_b.weight.shape[0], qrep.shape[1], False
-            )
+            or not a16w16_is_tuned(q_lora.shape[0], *merged.shape, False)
         ):
-            self.__dict__["_q_b_qrep_wq_b_merged"] = False
             return None
-        merged = torch.cat([qrep, wq_b.weight.data], dim=0).contiguous()
-        self.__dict__["_q_b_qrep_wq_b_merged"] = merged
         return merged
+
+    def merge_dcp_q_b_wq_b(
+        self: DeepseekV2AttentionMLA, q_b_all_heads: torch.Tensor
+    ) -> torch.Tensor:
+        """``q_b_all_heads`` as the first rows of ``dcp_q_b_wq_b_weight``, whose other rows
+        become the memory of the indexer's wq_b; unchanged where the two cannot share a GEMM.
+
+        Runs at load, ahead of every graph capture: a graph keeps the addresses it saw."""
+        from sglang.srt.lora.layers import BaseLayerWithLoRA
+
+        if (
+            not _use_aiter_gfx95
+            or self.indexer is None
+            or self.indexer.rocm_nope_prologue is None
+            or isinstance(self.indexer.wq_b, BaseLayerWithLoRA)
+        ):
+            return q_b_all_heads
+        weight = self.indexer.wq_b.weight
+        if (
+            self.indexer.wq_b.bias is not None
+            or q_b_all_heads.dtype != torch.bfloat16
+            or weight.dtype != torch.bfloat16
+            or q_b_all_heads.shape[1] != weight.shape[1]
+        ):
+            return q_b_all_heads
+        rows = q_b_all_heads.shape[0]
+        self.dcp_q_b_wq_b_weight = torch.cat([q_b_all_heads, weight.data])
+        weight.data = self.dcp_q_b_wq_b_weight[rows:]
+        return self.dcp_q_b_wq_b_weight[:rows]
 
     def _get_dcp_bmm96_weight(
         self: DeepseekV2AttentionMLA, attr: str, w_hkn: Optional[torch.Tensor]

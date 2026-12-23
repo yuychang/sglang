@@ -1484,7 +1484,9 @@ class ModelRunner:
                 continue
             if isinstance(qp.quant_method, UnquantizedLinearMethod):
                 local = qp.weight.data
-                m.q_b_proj_qrep_weight = dcp_group.all_gather(local.contiguous(), dim=0)
+                m.q_b_proj_qrep_weight = m.merge_dcp_q_b_wq_b(
+                    dcp_group.all_gather(local.contiguous(), dim=0)
+                )
                 # The local q_b_proj rows are this rank's slice of the replica;
                 # alias them so the replica does not double the q_b_proj
                 # footprint.
@@ -1500,6 +1502,12 @@ class ModelRunner:
             w_vc = absorb_weight_16bit(m.w_vc, m.w_scale)
             if w_vc is not None:
                 m.w_vc_qrep = dcp_group.all_gather(w_vc, dim=0)
+            # Gathered here only: an update would leave the other ranks' heads old.
+            m._derived_weight_cache_error = (
+                "Online weight updates are not supported with --dcp-replicate-q-proj: "
+                "the replicas of the other DCP ranks' heads are gathered at startup. "
+                "Restart with --no-dcp-replicate-q-proj to use online weight updates."
+            )
             n_prepared += 1
         logger.info(
             "dcp_replicate_q_proj: prepared full-head Q weights for %d MLA layers",
