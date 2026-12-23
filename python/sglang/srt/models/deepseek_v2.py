@@ -2689,6 +2689,9 @@ class DeepseekV2AttentionMLA(
         # pre-CUDA-graph-capture by the model runner; None unless replicate is on.
         self.w_kc_qrep = None
         self.q_b_proj_qrep_weight = None
+        # [q_b_proj_qrep_weight | the indexer's wq_b], the memory of both names, where
+        # one GEMM can run them (merge_dcp_q_b_wq_b)
+        self.dcp_q_b_wq_b_weight = None
         self.q_b_proj_qrep = None
         # Full-head bf16 w_vc for project-before-merge: the V up-projection runs
         # on every group head before the DCP a2a, so the wire carries v_head_dim.

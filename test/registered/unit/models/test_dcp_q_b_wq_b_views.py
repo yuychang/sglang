@@ -1,0 +1,173 @@
+"""--dcp-replicate-q-proj on gfx950: q_b of every head and the indexer's wq_b are one buffer.
+
+The decode step runs both through one GEMM. The names must stay views of that GEMM's weight:
+after load, and after an online weight update, which writes through the names only."""
+
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+import torch
+
+from sglang.srt.layers.quantization import unquant_hip
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.lora.layers import BaseLayerWithLoRA
+from sglang.srt.model_executor import model_runner
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    _model_load_weights_direct,
+)
+from sglang.srt.models.deepseek_common.attention_forward_methods import forward_mla_rocm
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+RANKS, RANK = 4, 2
+Q_B, WQ_B, LATENT = 6, 5, 16
+
+
+class _Linear(torch.nn.Module):
+    def __init__(self, rows, dtype=torch.bfloat16, bias=None):
+        super().__init__()
+        self.weight = torch.nn.Parameter(
+            torch.randn(rows, LATENT).to(dtype), requires_grad=False
+        )
+        self.bias = bias
+        self.quant_method = UnquantizedLinearMethod()
+
+
+class _Indexer(torch.nn.Module):
+    def __init__(self, **wq_b):
+        super().__init__()
+        self.wq_b = _Linear(WQ_B, **wq_b)
+        self.rocm_nope_prologue = SimpleNamespace(applies=lambda *a, **k: True)
+        self.fp4_index_k, self.use_gfx950_fused_indexer = True, False
+
+
+class _Attention(torch.nn.Module, forward_mla_rocm.DeepseekMLARocmForwardMixin):
+    supports_dcp_replicated_q_proj = has_q_b_proj = True
+
+    def __init__(self, indexer):
+        super().__init__()
+        self.q_b_proj, self.indexer = _Linear(Q_B), indexer
+        self.w_kc = self.w_vc = torch.zeros(1, 2, 2, dtype=torch.bfloat16)
+        self.w_scale, self.dcp_q_b_wq_b_weight = 1.0, None
+
+
+class _Group:
+    world_size, rank_in_group = RANKS, RANK
+
+    def all_gather(self, x, dim):
+        """Rank r holds this rank's rows + r - RANK."""
+        return torch.cat([x + (r - RANK) for r in range(RANKS)], dim=dim)
+
+
+def _load(indexer, gfx95=True):
+    model = torch.nn.Module()
+    model.attn = _Attention(indexer)
+    before = [p.data.clone() for p in model.parameters()]
+    with (
+        mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", gfx95),
+        mock.patch.object(
+            model_runner, "get_parallel", lambda: SimpleNamespace(dcp_group=_Group())
+        ),
+    ):
+        model_runner.ModelRunner._prepare_replicated_q_proj(
+            SimpleNamespace(model=model)
+        )
+    for old, new in zip(before, model.parameters(), strict=True):
+        assert torch.equal(old, new.data), "loading changed a weight"
+    return model
+
+
+def _decode_weight(attn, rows=8):
+    q = torch.zeros(rows, LATENT, dtype=torch.bfloat16)
+    with (
+        mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", True),
+        mock.patch.object(unquant_hip, "a16w16_is_tuned", lambda *a: True),
+        mock.patch.object(
+            forward_mla_rocm, "is_in_tc_piecewise_cuda_graph", lambda: False
+        ),
+    ):
+        return attn._get_dcp_q_b_wq_b_weight(q, q, None)
+
+
+class TestOneBuffer(CustomTestCase):
+    def assert_views(self, attn):
+        """Both names, and this rank's own q_b, are rows of the GEMM's weight."""
+        merged = attn.dcp_q_b_wq_b_weight
+        self.assertEqual(merged.shape, (RANKS * Q_B + WQ_B, LATENT))
+        for name, view, row in (
+            ("q_b of every head", attn.q_b_proj_qrep_weight, 0),
+            ("this rank's q_b", attn.q_b_proj.weight, RANK * Q_B),
+            ("wq_b", attn.indexer.wq_b.weight, RANKS * Q_B),
+        ):
+            with self.subTest(name):
+                self.assertEqual(view.data_ptr(), merged[row:].data_ptr())
+                self.assertTrue(torch.equal(view, merged[row : row + len(view)]))
+
+    def test_the_names_are_views_after_load(self):
+        attn = _load(_Indexer()).attn
+        self.assert_views(attn)
+        self.assertIs(_decode_weight(attn), attn.dcp_q_b_wq_b_weight)
+
+    def test_a_weight_update_through_the_names_reaches_the_gemm(self):
+        model = _load(_Indexer())
+        attn = model.attn
+        address = attn.dcp_q_b_wq_b_weight.data_ptr()
+        new = {
+            "attn.q_b_proj.weight": torch.full((Q_B, LATENT), 3.0),
+            "attn.indexer.wq_b.weight": torch.full((WQ_B, LATENT), 7.0),
+        }
+        _model_load_weights_direct(model, [(k, v.bfloat16()) for k, v in new.items()])
+        self.assert_views(attn)
+        merged = _decode_weight(attn)
+        # a captured graph reads this address
+        self.assertEqual(merged.data_ptr(), address)
+        own = merged[RANK * Q_B : (RANK + 1) * Q_B]
+        self.assertTrue((own == 3).all() and (merged[RANKS * Q_B :] == 7).all())
+
+    def test_no_second_copy_is_kept(self):
+        attn = _load(_Indexer()).attn
+        tensors = [attn.q_b_proj_qrep_weight, attn.q_b_proj.weight.data]
+        tensors += [attn.indexer.wq_b.weight.data, attn.dcp_q_b_wq_b_weight]
+        storages = {t.untyped_storage().data_ptr() for t in tensors}
+        self.assertEqual(len(storages), 1)
+        numel = attn.dcp_q_b_wq_b_weight.untyped_storage().nbytes() // 2
+        self.assertEqual(numel, (RANKS * Q_B + WQ_B) * LATENT)
+
+
+class TestDeclines(CustomTestCase):
+    def test_a_layer_without_the_shared_gemm_keeps_its_weights(self):
+        other = _Indexer()
+        other.rocm_nope_prologue = None
+        for name, indexer, gfx95 in (
+            ("another GPU", _Indexer(), False),
+            ("no indexer", None, True),
+            ("an indexer without the NoPE prologue", other, True),
+            ("an fp32 wq_b", _Indexer(dtype=torch.float32), True),
+            ("a wq_b with a bias", _Indexer(bias=torch.zeros(WQ_B)), True),
+        ):
+            with self.subTest(name):
+                address = indexer and indexer.wq_b.weight.data_ptr()
+                attn = _load(indexer, gfx95).attn
+                self.assertIsNone(attn.dcp_q_b_wq_b_weight)
+                self.assertEqual(len(attn.q_b_proj_qrep_weight), RANKS * Q_B)
+                self.assertEqual(
+                    attn.q_b_proj.weight.data_ptr(),
+                    attn.q_b_proj_qrep_weight[RANK * Q_B :].data_ptr(),
+                )
+                if indexer is not None:
+                    self.assertEqual(indexer.wq_b.weight.data_ptr(), address)
+                    self.assertIsNone(_decode_weight(attn))
+
+    def test_a_lora_wrapped_projection_runs_its_own_gemm(self):
+        attn = _load(_Indexer()).attn
+        wrapped = object.__new__(BaseLayerWithLoRA)
+        torch.nn.Module.__init__(wrapped)
+        attn.indexer.wq_b = wrapped
+        self.assertIsNone(_decode_weight(attn))
+
+
+if __name__ == "__main__":
+    unittest.main()
