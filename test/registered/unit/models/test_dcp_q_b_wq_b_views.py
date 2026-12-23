@@ -17,6 +17,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
     _model_load_weights_direct,
 )
+from sglang.srt.models.deepseek_common import deepseek_weight_loader
 from sglang.srt.models.deepseek_common.attention_forward_methods import forward_mla_rocm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -64,10 +65,7 @@ class _Group:
         return torch.cat([x + (r - RANK) for r in range(RANKS)], dim=dim)
 
 
-def _load(indexer, gfx95=True):
-    model = torch.nn.Module()
-    model.attn = _Attention(indexer)
-    before = [p.data.clone() for p in model.parameters()]
+def _replicate(model, gfx95=True):
     with (
         mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", gfx95),
         mock.patch.object(
@@ -77,6 +75,13 @@ def _load(indexer, gfx95=True):
         model_runner.ModelRunner._prepare_replicated_q_proj(
             SimpleNamespace(model=model)
         )
+
+
+def _load(indexer, gfx95=True):
+    model = torch.nn.Module()
+    model.attn = _Attention(indexer)
+    before = [p.data.clone() for p in model.parameters()]
+    _replicate(model, gfx95)
     for old, new in zip(before, model.parameters(), strict=True):
         assert torch.equal(old, new.data), "loading changed a weight"
     return model
@@ -147,15 +152,55 @@ class TestOnlineUpdate(CustomTestCase):
         """Why updates are refused: once this fails, the refusal can go."""
         model = _load(_Indexer())
         attn = model.attn
-        heads, w_kc = attn.q_b_proj_qrep_weight.clone(), attn.w_kc_qrep.clone()
+        heads = attn.q_b_proj_qrep_weight.clone()
         _model_load_weights_direct(
             model, [("attn.q_b_proj.weight", torch.full((Q_B, LATENT), 3.0))]
         )
-        attn.w_kc.fill_(3)  # the model's post-load hook absorbs the new kv_b in place
         changed = (attn.q_b_proj_qrep_weight != heads).any(1).nonzero().flatten()
         own = torch.arange(RANK * Q_B, (RANK + 1) * Q_B)
         self.assertTrue(torch.equal(changed, own))
-        self.assertTrue(torch.equal(attn.w_kc_qrep, w_kc))
+
+    def test_the_deepseek_and_glm_post_load_code_leaves_w_kc_and_w_vc_old(self):
+        """Their own code absorbs the new kv_b_proj; the copies of all heads keep the old one."""
+        heads, nope, v = 3, 4, 2
+        for arch, gfx95 in (
+            ("DeepseekV32ForCausalLM", False),
+            ("GlmMoeDsaForCausalLM", False),
+            ("GlmMoeDsaForCausalLM", True),  # one fp8 scale per tensor
+        ):
+            with (
+                self.subTest(arch, gfx95=gfx95),
+                mock.patch.object(deepseek_weight_loader, "_use_aiter_gfx95", gfx95),
+            ):
+                model = torch.nn.Module()
+                model.attn = attn = _Attention(_Indexer())
+                attn.kv_b_proj = _Linear(heads * (nope + v))
+                attn.qk_nope_head_dim, attn.v_head_dim = nope, v
+                attn.w_kc = attn.w_vc = None
+                owner = SimpleNamespace(
+                    config=SimpleNamespace(architectures=[arch], num_hidden_layers=1),
+                    quant_config=None,
+                    model=SimpleNamespace(
+                        layers=[SimpleNamespace(self_attn=attn)],
+                        start_layer=0,
+                        end_layer=1,
+                    ),
+                )
+                absorb = deepseek_weight_loader.DeepseekV2WeightLoaderMixin
+                absorb.post_load_weights(owner)
+                _replicate(model)
+                names = ("w_kc", "w_vc", "w_kc_qrep", "w_vc_qrep")
+                old = {n: getattr(attn, n).clone() for n in names}
+                self.assertEqual(old["w_vc_qrep"].shape[0], RANKS * heads)
+                attn.kv_b_proj.weight.data.copy_(
+                    torch.randn_like(attn.kv_b_proj.weight)
+                )
+                absorb.post_load_weights(
+                    owner, weight_names=["model.layers.0.self_attn.kv_b_proj.weight"]
+                )
+                for n in names:
+                    same = torch.equal(getattr(attn, n), old[n])
+                    self.assertEqual(same, n.endswith("_qrep"), n)
 
     def test_an_update_is_refused_before_it_writes(self):
         model = _load(_Indexer())
