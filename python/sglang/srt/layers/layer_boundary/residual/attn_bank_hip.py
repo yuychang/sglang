@@ -69,16 +69,23 @@ def stream_rows(rows: int, total: int, parallel) -> Optional[slice]:
     return slice(start, start + valid) if rows == valid else None
 
 
-def gather_stream_read(bank: "AttnResidual", normed: torch.Tensor) -> torch.Tensor:
+def gather_stream_read(
+    bank: "AttnResidual",
+    normed: torch.Tensor,
+    keep_rows: Optional[Callable[[torch.Tensor, int], bool]] = None,
+) -> torch.Tensor:
     """An attention read of a stream the MoE tail left on row shards, read there:
-    its normed input gathered onto every row (the residual stays on the shard).
-    Any other read as it is."""
+    its normed input gathered onto every row (the residual stays on the shard), or
+    a NaN of that shape when ``keep_rows`` took this rank's rows for an attention
+    that runs on them. Any other read as it is."""
     total = bank.block_residual.shape[0]
     if (
         not envs.SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_STREAM.get()
         or normed.shape[0] == total
     ):
         return normed
+    if keep_rows is not None and keep_rows(normed, total):
+        return normed.new_full((1, 1), float("nan")).expand(total, normed.shape[1])
     return gather_row_shards(normed, total)
 
 

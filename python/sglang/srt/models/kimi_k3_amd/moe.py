@@ -7,7 +7,7 @@ disabled.
 
 from __future__ import annotations
 
-from functools import cache, cached_property
+from functools import cache, cached_property, partial
 from typing import TYPE_CHECKING, Callable, Optional
 
 import msgspec
@@ -51,6 +51,7 @@ if _is_gfx95:
     from sglang.srt.layers import attn_residual_hip
     from sglang.srt.layers.layer_boundary.residual.attn_bank_hip import (
         RowShardRead,
+        gather_row_shards,
         row_shard,
     )
 # Up to this many rows the column tail's slice comes from split-K partials (faster than the
@@ -756,29 +757,78 @@ def row_shard_bank_hooks_hip(layer) -> dict:
             row_shards,
             shard_front=layer.mlp._hip.shard_front,
             completed_rows=lambda: layer.__dict__.pop("_completed_rows", None),
-        )
+        ),
+        keep_attn_rows=partial(_keep_attn_rows, layer),
     )
 
 
-def attend_completing_rows(layer, hidden_states: torch.Tensor, **kwargs):
-    """The attention of a batch whose o_proj a monokernel plugin (``_mono_rows``)
-    runs on this rank's rows alone, or None. It leaves the complete rows for the FFN
-    read (``RowShardRead.completed_rows``) and returns a NaN of the output's shape,
-    which that read never looks at."""
+def _rows_plugin(layer, num_tokens: int, method: str):
+    """``method`` of the monokernel plugin (``_mono_rows``) that completes this eager
+    batch's attention output on row shards, or None: no plugin, one without that
+    method, or a batch it or the FFN read does not take."""
     plugin = layer.__dict__.get("_mono_rows")
-    num_tokens = hidden_states.shape[0]
     if (
         plugin is None
+        or not hasattr(plugin, method)
         or not layer._row_shards(num_tokens)
         or torch.cuda.is_current_stream_capturing()
         or is_in_breakable_cuda_graph()
         or not plugin.takes(num_tokens)
     ):
         return None
+    return getattr(plugin, method)
+
+
+def _complete_rows(layer, rows: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    """Leaves the complete ``rows`` of the attention output for the FFN read
+    (``RowShardRead.completed_rows``). Returns a NaN of the output's shape, which that
+    read never looks at."""
     assert "_completed_rows" not in layer.__dict__, "no FFN read took the last rows"
-    core = layer.self_attn.forward_pre_o_proj(hidden_states=hidden_states, **kwargs)
-    layer.__dict__["_completed_rows"] = rows = plugin.o_proj(core)
+    layer.__dict__["_completed_rows"] = rows
     return rows.new_full((1, 1), float("nan")).expand(num_tokens, rows.shape[1])
+
+
+def _keep_attn_rows(layer, normed: torch.Tensor, num_tokens: int) -> bool:
+    """``AttnBankState.keep_attn_rows``: this rank's rows for ``attend_on_rows``."""
+    if _rows_plugin(layer, num_tokens, "attend") is None:
+        return False
+    layer.__dict__["_attn_rows"] = normed
+    return True
+
+
+def attend_on_rows(layer, hidden_states: torch.Tensor, forward_batch):
+    """(attention input on every row, None), or (the input as it came, the output)
+    of a batch whose whole attention a monokernel plugin runs on this rank's rows.
+    The plugin settles by the batch, the same on every rank, after the read already
+    kept the rows by its token count: a batch it declines is gathered here."""
+    rows = layer.__dict__.pop("_attn_rows", None)
+    num_tokens = hidden_states.shape[0]
+    attend = _rows_plugin(layer, num_tokens, "attend")
+    if attend is None or not layer._mono_rows.takes_batch(forward_batch):
+        if rows is not None:
+            hidden_states = gather_row_shards(rows, num_tokens)
+        return hidden_states, None
+    if rows is None:
+        # a dense layer before this one leaves the stream on every row
+        parallel = get_parallel()
+        start, valid = row_shard(
+            num_tokens, parallel.attn_tp_size, parallel.attn_tp_rank
+        )
+        rows = hidden_states[start : start + valid]
+    return hidden_states, _complete_rows(
+        layer, attend(rows, num_tokens, forward_batch), num_tokens
+    )
+
+
+def attend_completing_rows(layer, hidden_states: torch.Tensor, **kwargs):
+    """The attention of a batch whose o_proj a monokernel plugin (``_mono_rows``)
+    runs on this rank's rows alone, or None."""
+    num_tokens = hidden_states.shape[0]
+    o_proj = _rows_plugin(layer, num_tokens, "o_proj")
+    if o_proj is None:
+        return None
+    core = layer.self_attn.forward_pre_o_proj(hidden_states=hidden_states, **kwargs)
+    return _complete_rows(layer, o_proj(core), num_tokens)
 
 
 def prepare_hip_paths(layer) -> None:

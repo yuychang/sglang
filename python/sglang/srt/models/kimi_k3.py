@@ -196,6 +196,7 @@ if _is_gfx95:
     from sglang.srt.models.kimi_k3_amd.moe import (
         KimiK3MoEHip,
         attend_completing_rows,
+        attend_on_rows,
         link_hip_paths,
         prepare_hip_paths,
         row_shard_bank_hooks_hip,
@@ -3652,6 +3653,11 @@ class KimiK3DecoderLayer(nn.Module):
         # (matching the idle skip in other DP-attention models).
         if forward_batch.forward_mode.is_idle():
             return hidden_states
+
+        if _is_gfx95:
+            hidden_states, output = attend_on_rows(self, hidden_states, forward_batch)
+            if output is not None:
+                return output
 
         # MLA layers with q_lora_rank read their latent inputs from the
         # attention-TP context.
