@@ -1678,10 +1678,21 @@ class DeepseekMLARocmForwardMixin:
         parallel = get_parallel()
         if parallel.dcp_comm_backend != "a2a" or is_in_tc_piecewise_cuda_graph():
             return None
+        w_vc_tiled = self._get_dcp_bmm96_weight("_w_vc_qrep_tiled", self.w_vc_qrep)
+        plugin = self.__dict__.get("_mono_dsa")
+        if plugin is not None:
+            out = plugin.tail(
+                partials=attn_output,
+                lse=lse,
+                w_vc_tiled=w_vc_tiled,
+                base_e=is_lse_base_on_e,
+                gate=output_gate,
+            )
+            if out is not None:
+                return out
         ll_comm = get_active_dcp_ll_comm(parallel.dcp_group)
         if ll_comm is None or ll_comm.vproj is None:
             return None
-        w_vc_tiled = self._get_dcp_bmm96_weight("_w_vc_qrep_tiled", self.w_vc_qrep)
         if not can_use_dcp_vproj_a2a(attn_output, lse, w_vc_tiled):
             return None
         return dcp_vproj_a2a_hip(

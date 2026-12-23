@@ -1098,6 +1098,20 @@ def fp4_topk_paged(
         local_lens,
         width,
     )
+    # a monokernel plugin's launches for this layer's steps; each returns None where it does not apply
+    plugin = indexer.__dict__.get("_mono_dsa")
+    if plugin is not None:
+        slots = plugin.topk(
+            logits=logits,
+            local_lens=local_lens,
+            global_lens=seqlens_32.view(-1)[:q_offset],
+            page_table=block_tables,
+            topk=indexer.index_topk,
+            page_size=page_size,
+            out_len=metadata.attn_metadata.dcp_topk_length,
+        )
+        if slots is not None:
+            return slots
     return dcp_local_topk(
         logits,
         local_lens,
