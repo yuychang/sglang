@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import TYPE_CHECKING, Dict, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional
 
 import torch
 
@@ -59,7 +59,10 @@ def init_draft_backend(backend: TritonAttnBackend, model_runner: ModelRunner) ->
         and not backend.use_mla
         and envs.SGLANG_OPT_DSPARK_DRAFT_FLYDSL_ATTN.get()
     ):
-        _init_dspark_draft_flydsl_attn(backend)
+        graphs = None
+        if envs.SGLANG_OPT_SPEC_SKIP_UNREAD_METADATA.get():
+            graphs = RailOnlyGraphs(model_runner.model_config.num_attention_layers)
+        _init_dspark_draft_flydsl_attn(backend, graphs)
     if algorithm.is_dflash() and backend.use_mla and backend.dcp_size > 1:
         backend.mla_dcp_window_verify = MlaDcpWindowVerify(backend)
         # Each layer applies its own window there, so the backend builds no
@@ -67,7 +70,38 @@ def init_draft_backend(backend: TritonAttnBackend, model_runner: ModelRunner) ->
         backend.sliding_window_size = None
 
 
-def _init_dspark_draft_flydsl_attn(backend: TritonAttnBackend) -> None:
+class RailOnlyGraphs:
+    """The captured draft graphs whose every attention layer ran the FlyDSL kernel. Of the
+    verify metadata it reads a window rail's indptr and indices and ``qo_indptr``, which is
+    the same at every step, so nothing reads the rest before these graphs' replays."""
+
+    def __init__(self, num_layers: int):
+        self._num_layers = num_layers
+        self._layers_taken: Dict[int, List[bool]] = {}
+        self._qo_indptr: Dict[int, torch.Tensor] = {}
+
+    def qo_indptr(
+        self, *, num_requests: int, num_tokens_per_req: int, like: torch.Tensor
+    ) -> torch.Tensor:
+        """0, n, 2 n, ..: a graph's ``qo_indptr`` in a buffer that no step rewrites, as long
+        as ``like``, the backend's own."""
+        full = self._qo_indptr.get(num_tokens_per_req)
+        if full is None:
+            full = torch.arange(like.shape[0], dtype=like.dtype, device=like.device)
+            full = self._qo_indptr[num_tokens_per_req] = full * num_tokens_per_req
+        return full[: num_requests + 1]
+
+    def note_layer(self, *, num_requests: int, taken: bool) -> None:
+        if torch.cuda.is_current_stream_capturing():
+            self._layers_taken.setdefault(num_requests, []).append(taken)
+
+    def covers(self, num_requests: int) -> bool:
+        return self._layers_taken.get(num_requests) == [True] * self._num_layers
+
+
+def _init_dspark_draft_flydsl_attn(
+    backend: TritonAttnBackend, graphs: Optional[RailOnlyGraphs] = None
+) -> None:
     """Route a GQA DSpark draft's verify attention to the FlyDSL split kernel (gfx950:
     init_draft_backend runs only there). A call outside its slice takes the verify
     kernel the backend would run without it (grouped-head or split-KV), else
@@ -92,9 +126,14 @@ def _init_dspark_draft_flydsl_attn(backend: TritonAttnBackend) -> None:
         then = None
 
     def verify_fwd(*args, bf16_dot: bool = False, **kwargs) -> bool:
-        if verify_gqa_draft_fwd_flydsl(*args, bf16_dot=bf16_dot, **kwargs):
-            return True
-        return then is not None and then(*args, **kwargs)
+        taken = verify_gqa_draft_fwd_flydsl(*args, bf16_dot=bf16_dot, **kwargs)
+        if graphs is not None:
+            qo_indptr = args[6]  # of every verify kernel forward_extend may call
+            graphs.note_layer(num_requests=qo_indptr.shape[0] - 1, taken=taken)
+        return taken or (then is not None and then(*args, **kwargs))
+
+    if graphs is not None:
+        backend.rail_only_graphs_hip = graphs
 
     backend.verify_mla_draft_fwd = torch.compiler.disable(verify_fwd)
     logger.info(

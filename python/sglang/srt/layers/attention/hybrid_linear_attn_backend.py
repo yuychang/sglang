@@ -2181,6 +2181,16 @@ class HybridLinearAttnBackend(AttentionBackend):
                     "request-scoped ring without rows"
                 )
                 ring_indices = state_slots.request_units[:request_number]
+            if (
+                src_indices_raw is None
+                and envs.SGLANG_OPT_SPEC_SKIP_UNREAD_METADATA.get()
+            ):
+                # The batch positions, which the commit would else count out per step.
+                src_indices_raw = (
+                    self.linear_attn_backend.verify_intermediate_state_indices[
+                        :request_number
+                    ]
+                )
             commit_kda_replayssm_after_verify(
                 spec_state=mamba_caches,
                 state_batch_indices=state_indices_tensor,
