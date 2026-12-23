@@ -214,6 +214,8 @@ class TritonAttnBackend(AttentionBackend):
     mla_dcp_window_verify: Optional[MlaDcpWindowVerify] = None
     # A ROCm GQA DSpark draft's KV ring; None reads the window from pool slots.
     gqa_draft_kv_ring_hip: Optional[DFlashDraftKVRing] = None
+    # SGLANG_OPT_SPEC_SKIP_UNREAD_METADATA with the FlyDSL draft attention.
+    rail_only_graphs_hip: Optional[_draft_hip.RailOnlyGraphs] = None
     # Every window rail this backend builds: the sub-pool the window layers
     # read, with the window they attend over; set per instance in __init__.
     window_lengths: Mapping[str, int] = MappingProxyType({})
@@ -880,6 +882,20 @@ class TritonAttnBackend(AttentionBackend):
         req_pool_indices: torch.Tensor,
     ):
         """Fill all cuda-graph buffers for target_verify mode."""
+        if (
+            self.rail_only_graphs_hip is not None
+            and self.rail_only_graphs_hip.covers(bs)
+            and (spec_info is None or spec_info.custom_mask is None)
+        ):
+            self._window_rails(
+                plan,
+                bs,
+                seq_lens[:bs],
+                req_pool_indices,
+                with_offsets=False,
+                graph=True,
+            )
+            return
         num_tokens_per_req = self._target_verify_num_tokens_per_req(spec_info)
         windows = self.window_lengths
         if (
@@ -1585,6 +1601,13 @@ class TritonAttnBackend(AttentionBackend):
                 else None
             )
             max_extend_len = self._target_verify_num_tokens_per_req(spec_info)
+            qo_indptr = self.qo_indptr[: bs + 1]
+            if self.rail_only_graphs_hip is not None:
+                qo_indptr = self.rail_only_graphs_hip.qo_indptr(
+                    num_requests=bs,
+                    num_tokens_per_req=max_extend_len,
+                    like=self.qo_indptr,
+                )
             return ForwardMetadata(
                 attn_logits=None,
                 attn_lse=None,
@@ -1592,7 +1615,7 @@ class TritonAttnBackend(AttentionBackend):
                 num_kv_splits=None,
                 kv_indptr=self.kv_indptr[: bs + 1],
                 kv_indices=self.cuda_graph_kv_indices,
-                qo_indptr=self.qo_indptr[: bs + 1],
+                qo_indptr=qo_indptr,
                 custom_mask=custom_mask,
                 mask_indptr=self.mask_indptr[: bs + 1],
                 windows=self._graph_window_rails(bs, out_cache_locs, with_offsets=True),
