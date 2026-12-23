@@ -2020,6 +2020,9 @@ class Envs:
     SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # Launch nothing for verify metadata that no kernel of this server reads (bit-identical):
+    # each part is skipped only where its own condition holds, else it is written as before.
+    SGLANG_OPT_SPEC_SKIP_UNREAD_METADATA = EnvBool(False)
     # The post-verify graphs' per-round input load as one small_field_copy launch that also
     # reads the injected acceptance length from its pinned host slot (bit-identical); needs
     # SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.
