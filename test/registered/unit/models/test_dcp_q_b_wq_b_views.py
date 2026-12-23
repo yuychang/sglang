@@ -14,6 +14,7 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.model_executor import model_runner
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    WeightUpdater,
     _model_load_weights_direct,
 )
 from sglang.srt.models.deepseek_common.attention_forward_methods import forward_mla_rocm
@@ -50,7 +51,8 @@ class _Attention(torch.nn.Module, forward_mla_rocm.DeepseekMLARocmForwardMixin):
     def __init__(self, indexer):
         super().__init__()
         self.q_b_proj, self.indexer = _Linear(Q_B), indexer
-        self.w_kc = self.w_vc = torch.zeros(1, 2, 2, dtype=torch.bfloat16)
+        self.w_kc = torch.ones(1, 2, 2, dtype=torch.bfloat16)
+        self.w_vc = self.w_kc.clone()
         self.w_scale, self.dcp_q_b_wq_b_weight = 1.0, None
 
 
@@ -135,6 +137,52 @@ class TestOneBuffer(CustomTestCase):
         self.assertEqual(len(storages), 1)
         numel = attn.dcp_q_b_wq_b_weight.untyped_storage().nbytes() // 2
         self.assertEqual(numel, (RANKS * Q_B + WQ_B) * LATENT)
+
+
+class TestOnlineUpdate(CustomTestCase):
+    """The replicas of the other ranks' heads are gathered once, at startup. An update writes
+    this rank's weights only, so the full-head decode would mix old and new heads."""
+
+    def test_an_update_leaves_the_other_ranks_heads_old(self):
+        """Why updates are refused: once this fails, the refusal can go."""
+        model = _load(_Indexer())
+        attn = model.attn
+        heads, w_kc = attn.q_b_proj_qrep_weight.clone(), attn.w_kc_qrep.clone()
+        _model_load_weights_direct(
+            model, [("attn.q_b_proj.weight", torch.full((Q_B, LATENT), 3.0))]
+        )
+        attn.w_kc.fill_(3)  # the model's post-load hook absorbs the new kv_b in place
+        changed = (attn.q_b_proj_qrep_weight != heads).any(1).nonzero().flatten()
+        own = torch.arange(RANK * Q_B, (RANK + 1) * Q_B)
+        self.assertTrue(torch.equal(changed, own))
+        self.assertTrue(torch.equal(attn.w_kc_qrep, w_kc))
+
+    def test_an_update_is_refused_before_it_writes(self):
+        model = _load(_Indexer())
+        before = {k: v.detach().clone() for k, v in model.named_parameters()}
+        updater = WeightUpdater(
+            tp_rank=0,
+            device="cpu",
+            gpu_id=0,
+            model_config=None,
+            custom_weight_loaders={},
+            get_model=lambda: model,
+            update_model_fields=lambda *a, **k: None,
+            recapture_cuda_graph=lambda: None,
+            get_model_runner=lambda: None,
+        )
+        with mock.patch(
+            "sglang.srt.weight_cache.utils.get_model",
+            return_value=SimpleNamespace(weight_cache_mode="off"),
+        ):
+            ok, why = updater.update_weights_from_tensor(
+                [("attn.q_b_proj.weight", torch.full((Q_B, LATENT), 3.0))],
+                load_format="direct",
+            )
+        self.assertFalse(ok)
+        self.assertIn("--no-dcp-replicate-q-proj", why)
+        for name, value in model.named_parameters():
+            self.assertTrue(torch.equal(value, before[name]), name)
 
 
 class TestDeclines(CustomTestCase):

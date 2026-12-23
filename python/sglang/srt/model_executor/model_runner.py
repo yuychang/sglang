@@ -1502,6 +1502,12 @@ class ModelRunner:
             w_vc = absorb_weight_16bit(m.w_vc, m.w_scale)
             if w_vc is not None:
                 m.w_vc_qrep = dcp_group.all_gather(w_vc, dim=0)
+            # Gathered here only: an update would leave the other ranks' heads old.
+            m._derived_weight_cache_error = (
+                "Online weight updates are not supported with --dcp-replicate-q-proj: "
+                "the replicas of the other DCP ranks' heads are gathered at startup. "
+                "Restart with --no-dcp-replicate-q-proj to use online weight updates."
+            )
             n_prepared += 1
         logger.info(
             "dcp_replicate_q_proj: prepared full-head Q weights for %d MLA layers",
