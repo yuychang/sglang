@@ -250,7 +250,7 @@ def init_indexer_hip(indexer, config) -> None:
     from sglang.srt.layers.attention.dsa.indexer_prologue_hip import (
         make_rocm_nope_prologue,
     )
-    from sglang.srt.runtime_context import get_exec
+    from sglang.srt.runtime_context import get_exec, get_parallel
 
     # MXFP4 index-K (Kimi-K3.1 on gfx950, DCP1 or DCP-sharded); the pool checks the setup
     indexer.fp4_index_k = get_exec().kernel.enable_dsa_fp4_indexer
@@ -286,6 +286,14 @@ def init_indexer_hip(indexer, config) -> None:
 
         # build the JIT modules at load, not in the first long prefill
         prefill_filter_topk_hip.build()
+    if (
+        envs.SGLANG_ROCM_DSA_FP4_FILTER_TOPK.get()
+        and get_parallel().attn_dcp_size > 1
+        and _fp4_filter_topk_supported(indexer)
+    ):
+        from sglang.kernels.ops.attention.dsa import prefill_filter_topk_fp4_hip
+
+        prefill_filter_topk_fp4_hip.build()
 
 
 def hist_topk_paged(
@@ -1323,6 +1331,23 @@ def filter_topk_usable(indexer, metadata, forward_batch, rows: int, n_kv: int) -
     )
 
 
+def _fp4_filter_topk_supported(indexer) -> bool:
+    """The indexer's fixed half of fp4_filter_topk_usable, but for the switch, which is
+    read at every prefill."""
+    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
+
+    return (
+        envs.SGLANG_DSA_FUSE_TOPK.get()
+        and _is_gfx95
+        and indexer.fp4_index_k
+        and indexer.n_heads == filter_hip.NUM_HEADS
+        and indexer.head_dim == filter_hip.HEAD_DIM
+        and indexer.index_topk == filter_hip.TOPK
+        and indexer.num_init_tokens == 0
+        and indexer.num_local_tokens == 0
+    )
+
+
 def fp4_filter_topk_usable(indexer, metadata, forward_batch) -> bool:
     """Whether a DCP prefill's ragged top-k over MXFP4 index keys comes from
     prefill_filter_topk_fp4_hip. Decided before the keys are gathered: the filter reads
@@ -1333,15 +1358,8 @@ def fp4_filter_topk_usable(indexer, metadata, forward_batch) -> bool:
 
     if not (
         envs.SGLANG_ROCM_DSA_FP4_FILTER_TOPK.get()
-        and envs.SGLANG_DSA_FUSE_TOPK.get()
-        and _is_gfx95
-        and indexer.fp4_index_k
+        and _fp4_filter_topk_supported(indexer)
         and getattr(metadata, "dcp_size", 1) > 1
-        and indexer.n_heads == filter_hip.NUM_HEADS
-        and indexer.head_dim == filter_hip.HEAD_DIM
-        and indexer.index_topk == filter_hip.TOPK
-        and indexer.num_init_tokens == 0
-        and indexer.num_local_tokens == 0
         and metadata.topk_backend.is_sgl_kernel()
         and not metadata.force_unfused_topk
         and metadata.topk_transform_method == TopkTransformMethod.RAGGED

@@ -319,6 +319,45 @@ def test_fuse_topk_opt_out_skips_the_build(monkeypatch):
     assert not dsa_indexer_hip._filter_topk_supported(indexer)
 
 
+@pytest.mark.parametrize(
+    "switch, dcp_size, builds", ((True, 8, 1), (False, 8, 0), (True, 1, 0))
+)
+def test_fp4_filter_is_built_at_load(monkeypatch, switch, dcp_size, builds):
+    """A DCP server that starts with the FP4 filter on has compiled it before the first
+    long prefill, which would otherwise wait for the compiler."""
+    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_fp4_hip
+    from sglang.srt import runtime_context
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.dsa import dsa_indexer_hip, indexer_prologue_hip
+
+    built = []
+    monkeypatch.setattr(prefill_filter_topk_fp4_hip, "build", lambda: built.append(1))
+    monkeypatch.setattr(envs.SGLANG_ROCM_DSA_FP4_FILTER_TOPK, "get", lambda: switch)
+    monkeypatch.setattr(
+        runtime_context,
+        "get_exec",
+        lambda: SimpleNamespace(kernel=SimpleNamespace(enable_dsa_fp4_indexer=True)),
+    )
+    monkeypatch.setattr(
+        runtime_context, "get_parallel", lambda: SimpleNamespace(attn_dcp_size=dcp_size)
+    )
+    monkeypatch.setattr(
+        indexer_prologue_hip, "make_rocm_nope_prologue", lambda indexer: object()
+    )
+    monkeypatch.setattr(dsa_indexer_hip, "fp4_topk_lanes", lambda indexer, config: None)
+    monkeypatch.setattr(dsa_indexer_hip, "_prefill_mqa_logits_fn", lambda: None)
+    indexer = SimpleNamespace(
+        apply_hadamard=False,
+        n_heads=filter_topk.NUM_HEADS,
+        head_dim=filter_topk.HEAD_DIM,
+        index_topk=filter_topk.TOPK,
+        num_init_tokens=0,
+        num_local_tokens=0,
+    )
+    dsa_indexer_hip.init_indexer_hip(indexer, config=None)
+    assert len(built) == builds
+
+
 def test_launchers_take_max_keys():
     """The gate passes at most MAX_KEYS index K rows: the launchers must take that
     many and refuse one more."""
