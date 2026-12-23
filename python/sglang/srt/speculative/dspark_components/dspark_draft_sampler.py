@@ -159,10 +159,12 @@ class DsparkDraftSampler:
                 dtype=torch.bfloat16,
                 device=self.out.device,
             )
-        self.markov_head._derived_weight_cache_error = (
+        self.markov_head._derived_weight_cache_error = getattr(
+            walker,
+            "weight_error",
             "Online weight updates are not supported with "
             "SGLANG_DSPARK_OPT_INT8_MARKOV_WALK: the draft walks an int8 copy of the "
-            "markov head made at startup."
+            "markov head made at startup.",
         )
 
     def _step_logits(self, base_logits: torch.Tensor) -> torch.Tensor:
@@ -325,6 +327,20 @@ def maybe_build_draft_sampler(
             online_estimator=acceptance_estimator is not None,
             tp_rank=tp_rank,
         )
+    else:
+        # A monokernel plugin's walk of the block over this rank's vocab shard, set on
+        # the draft model at attach. It returns None for a setup it does not take, on
+        # every rank alike.
+        plugin_walker = draft_model.__dict__.get("_mono_markov_walker")
+        if plugin_walker is not None:
+            markov_walker = plugin_walker(
+                gamma=gamma,
+                max_bs=max_bs,
+                noise=noise,
+                greedy_draft=greedy_draft,
+                sharded_accept=sharded_accept,
+                estimator=acceptance_estimator is not None,
+            )
     sampler = DsparkDraftSampler(
         model=draft_model,
         gamma=gamma,
