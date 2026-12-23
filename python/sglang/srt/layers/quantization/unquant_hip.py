@@ -7,6 +7,7 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.srt.utils.aiter import use_aiter
 
@@ -23,6 +24,11 @@ _HIPBLASLT_ROWS = {
     # Muse Spark TP4 QKV + output gate projection: 0.74-0.86x at 136-256 rows on MI355X, level from 320.
     (4608, 8192): (129, 256),
 }
+# Kimi-K3.1 TP8's other prefill GEMMs, (N, K) -> the row ranges hipBLASLt takes while k31_prefill_on_hipblaslt is
+# set: no slower there than AITER's table on MI355X. Decode rows keep the table.
+_K31_PREFILL_ROWS: dict[tuple[int, int], tuple[tuple[int, int], ...]] = {}
+# read at every call
+k31_prefill_on_hipblaslt = envs.SGLANG_ROCM_K31_PREFILL_HIPBLASLT.get()
 
 
 @functools.lru_cache(maxsize=4096)
@@ -75,8 +81,10 @@ def _dma_aligned(t: torch.Tensor) -> bool:
 
 def prefer_hipblaslt(m: int, n: int, k: int) -> bool:
     """Whether this bf16 GEMM goes to hipBLASLt (torch.mm) rather than AITER's tuned table."""
-    rows = _HIPBLASLT_ROWS.get((n, k))
-    return _is_gfx95 and rows is not None and rows[0] <= m <= rows[1]
+    ranges = [_HIPBLASLT_ROWS[n, k]] if (n, k) in _HIPBLASLT_ROWS else []
+    if k31_prefill_on_hipblaslt:
+        ranges.extend(_K31_PREFILL_ROWS.get((n, k), ()))
+    return _is_gfx95 and any(first <= m <= last for first, last in ranges)
 
 
 def a16w16_into(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> bool:

@@ -2755,6 +2755,9 @@ class Envs:
     # of the packed captures and the group gathers [N, hidden] rows instead of [N, captures x hidden] (not bitwise
     # the projection of the gathered captures; draft context only).
     SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD = EnvBool(True)
+    # Kimi-K3.1 TP8 prefill GEMMs on hipBLASLt instead of AITER's tuned table, for the shapes and rows where it is no
+    # slower (unquant_hip._K31_PREFILL_ROWS).
+    SGLANG_ROCM_K31_PREFILL_HIPBLASLT = EnvBool(False)
     # Split-K 17..128-row GEMMs (tiled copy or row-major) for the weight shapes the
     # ROCm Muse Spark model registers (O projection, MoE pooler / unpooler, DFlash draft MLP).
     SGLANG_ROCM_MUSE_DENSE_TILED = EnvBool(True)
