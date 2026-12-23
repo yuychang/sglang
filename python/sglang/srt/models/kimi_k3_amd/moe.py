@@ -752,8 +752,33 @@ def row_shard_bank_hooks_hip(layer) -> dict:
             o_proj, tp_size=get_parallel().attn_tp_size, row_shards=row_shards
         )
     return dict(
-        ffn_row_shard=RowShardRead(row_shards, shard_front=layer.mlp._hip.shard_front)
+        ffn_row_shard=RowShardRead(
+            row_shards,
+            shard_front=layer.mlp._hip.shard_front,
+            completed_rows=lambda: layer.__dict__.pop("_completed_rows", None),
+        )
     )
+
+
+def attend_completing_rows(layer, hidden_states: torch.Tensor, **kwargs):
+    """The attention of a batch whose o_proj a monokernel plugin (``_mono_rows``)
+    runs on this rank's rows alone, or None. It leaves the complete rows for the FFN
+    read (``RowShardRead.completed_rows``) and returns a NaN of the output's shape,
+    which that read never looks at."""
+    plugin = layer.__dict__.get("_mono_rows")
+    num_tokens = hidden_states.shape[0]
+    if (
+        plugin is None
+        or not layer._row_shards(num_tokens)
+        or torch.cuda.is_current_stream_capturing()
+        or is_in_breakable_cuda_graph()
+        or not plugin.takes(num_tokens)
+    ):
+        return None
+    assert "_completed_rows" not in layer.__dict__, "no FFN read took the last rows"
+    core = layer.self_attn.forward_pre_o_proj(hidden_states=hidden_states, **kwargs)
+    layer.__dict__["_completed_rows"] = rows = plugin.o_proj(core)
+    return rows.new_full((1, 1), float("nan")).expand(num_tokens, rows.shape[1])
 
 
 def prepare_hip_paths(layer) -> None:

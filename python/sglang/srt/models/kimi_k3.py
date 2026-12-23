@@ -195,6 +195,7 @@ if _is_gfx95:
     )
     from sglang.srt.models.kimi_k3_amd.moe import (
         KimiK3MoEHip,
+        attend_completing_rows,
         link_hip_paths,
         prepare_hip_paths,
         row_shard_bank_hooks_hip,
@@ -3664,12 +3665,15 @@ class KimiK3DecoderLayer(nn.Module):
             attn_inputs = AttentionInputs(hidden_states, forward_batch, qkv_latent_func)
             get_attn_tp_context().set_attn_inputs(attn_inputs)
 
-        result = self.self_attn(
+        inputs = dict(
             hidden_states=hidden_states,
             positions=positions,
             forward_batch=forward_batch,
             zero_allocator=zero_allocator,
         )
+        result = attend_completing_rows(self, **inputs) if _is_gfx95 else None
+        if result is None:
+            result = self.self_attn(**inputs)
         if isinstance(result, tuple):
             result = result[0]
 
