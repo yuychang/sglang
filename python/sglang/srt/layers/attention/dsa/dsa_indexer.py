@@ -2192,7 +2192,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             rocm=_is_hip,
         )
 
-        if not need_chunk and not split and tp_split is None:
+        # the filter reads the gathered rows, which the scorer below does not take
+        if not need_chunk and not split and tp_split is None and not fp4_filter_topk:
             assert q_fp8[:q_offset].shape[0] != 0
             with self._with_real_sm_count():
                 if _is_gfx95_supported:

@@ -320,15 +320,16 @@ def test_fuse_topk_opt_out_skips_the_build(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "switch, dcp_size, builds", ((True, 8, 1), (False, 8, 0), (True, 1, 0))
+    "switch, shards, builds", ((True, True, 1), (False, True, 0), (True, False, 0))
 )
-def test_fp4_filter_is_built_at_load(monkeypatch, switch, dcp_size, builds):
+def test_fp4_filter_is_built_at_load(monkeypatch, switch, shards, builds):
     """A DCP server that starts with the FP4 filter on has compiled it before the first
     long prefill, which would otherwise wait for the compiler."""
     from sglang.kernels.ops.attention.dsa import prefill_filter_topk_fp4_hip
     from sglang.srt import runtime_context
     from sglang.srt.environ import envs
     from sglang.srt.layers.attention.dsa import dsa_indexer_hip, indexer_prologue_hip
+    from sglang.srt.layers.dcp import layout
 
     built = []
     monkeypatch.setattr(prefill_filter_topk_fp4_hip, "build", lambda: built.append(1))
@@ -338,8 +339,11 @@ def test_fp4_filter_is_built_at_load(monkeypatch, switch, dcp_size, builds):
         "get_exec",
         lambda: SimpleNamespace(kernel=SimpleNamespace(enable_dsa_fp4_indexer=True)),
     )
+    monkeypatch.setattr(layout, "_dsa_shards_index_k", shards)
     monkeypatch.setattr(
-        runtime_context, "get_parallel", lambda: SimpleNamespace(attn_dcp_size=dcp_size)
+        layout,
+        "get_parallel",
+        lambda: SimpleNamespace(attn_dcp_size=8 if shards else 1),
     )
     monkeypatch.setattr(
         indexer_prologue_hip, "make_rocm_nope_prologue", lambda indexer: object()
@@ -391,7 +395,10 @@ def _fp4_inputs(rows: int, keys: int, seed: int, distinct_keys: int = 0):
     u8 = dict(dtype=torch.uint8, generator=gen)
     num = distinct_keys or keys
     kv = torch.cat(
-        [torch.randint(0, 256, (num, 64), **u8), torch.randint(120, 126, (num, 4), **u8)],
+        [
+            torch.randint(0, 256, (num, 64), **u8),
+            torch.randint(120, 126, (num, 4), **u8),
+        ],
         dim=1,
     )
     if distinct_keys:

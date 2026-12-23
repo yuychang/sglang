@@ -15,7 +15,7 @@ from sglang.kernels.ops.attention.dsa import (
 )
 from sglang.kernels.ops.attention.fla.layernorm_gated import rms_norm_gated
 from sglang.srt.environ import envs
-from sglang.srt.layers.dcp.layout import get_dcp_lens
+from sglang.srt.layers.dcp.layout import dsa_shards_index_k, get_dcp_lens
 from sglang.srt.layers.layernorm import LayerNorm
 from sglang.srt.utils import is_gfx95_supported, print_info_once
 
@@ -250,7 +250,7 @@ def init_indexer_hip(indexer, config) -> None:
     from sglang.srt.layers.attention.dsa.indexer_prologue_hip import (
         make_rocm_nope_prologue,
     )
-    from sglang.srt.runtime_context import get_exec, get_parallel
+    from sglang.srt.runtime_context import get_exec
 
     # MXFP4 index-K (Kimi-K3.1 on gfx950, DCP1 or DCP-sharded); the pool checks the setup
     indexer.fp4_index_k = get_exec().kernel.enable_dsa_fp4_indexer
@@ -286,10 +286,8 @@ def init_indexer_hip(indexer, config) -> None:
 
         # build the JIT modules at load, not in the first long prefill
         prefill_filter_topk_hip.build()
-    if (
-        envs.SGLANG_ROCM_DSA_FP4_FILTER_TOPK.get()
-        and get_parallel().attn_dcp_size > 1
-        and _fp4_filter_topk_supported(indexer)
+    if envs.SGLANG_ROCM_DSA_FP4_FILTER_TOPK.get() and _fp4_filter_topk_supported(
+        indexer
     ):
         from sglang.kernels.ops.attention.dsa import prefill_filter_topk_fp4_hip
 
@@ -1340,6 +1338,9 @@ def _fp4_filter_topk_supported(indexer) -> bool:
         envs.SGLANG_DSA_FUSE_TOPK.get()
         and _is_gfx95
         and indexer.fp4_index_k
+        # it reads the rows gathered from the DCP shards. Not metadata.dcp_size, which
+        # is 1 for sharded keys: it counts the ranks that split the rows between them
+        and dsa_shards_index_k()
         and indexer.n_heads == filter_hip.NUM_HEADS
         and indexer.head_dim == filter_hip.HEAD_DIM
         and indexer.index_topk == filter_hip.TOPK
@@ -1359,7 +1360,6 @@ def fp4_filter_topk_usable(indexer, metadata, forward_batch) -> bool:
     if not (
         envs.SGLANG_ROCM_DSA_FP4_FILTER_TOPK.get()
         and _fp4_filter_topk_supported(indexer)
-        and getattr(metadata, "dcp_size", 1) > 1
         and metadata.topk_backend.is_sgl_kernel()
         and not metadata.force_unfused_topk
         and metadata.topk_transform_method == TopkTransformMethod.RAGGED
