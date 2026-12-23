@@ -761,6 +761,7 @@ class DeepseekMLARocmForwardMixin:
         # A monokernel plugin that already ran the projection front (fused_qkv_a,
         # the q / kv norms, q_b: ``_mono_pre``) hands its outputs in.
         pre = self.__dict__.get("_mono_pre")
+        plugin = self.__dict__.get("_mono_dsa")
         if self.q_lora_rank is not None and pre is not None:
             q = pre["q"].view(-1, self.num_local_heads, self.qk_head_dim)
             pack_q8_for_asm = self._pack_q8_for_asm(q_replicate_active, q)
@@ -931,7 +932,18 @@ class DeepseekMLARocmForwardMixin:
                     else None
                 )
                 if merged_q_wq is not None:
-                    merged_out = a16w16_linear(q, merged_q_wq)
+                    merged_out = None
+                    if plugin is not None:
+                        # writes wq_b's columns; q_b's and q_nope @ w_kc come with the plugin's top-k
+                        merged_out = plugin.query(
+                            q=q,
+                            weight=merged_q_wq,
+                            w_kc_tiled=self._get_dcp_bmm96_weight(
+                                "_w_kc_qrep_tiled", self.w_kc_qrep
+                            ),
+                        )
+                    if merged_out is None:
+                        merged_out = a16w16_linear(q, merged_q_wq)
                     n_qb = self.q_b_proj_qrep_weight.shape[0]
                     q = merged_out[:, :n_qb].unflatten(
                         -1,
@@ -998,6 +1010,8 @@ class DeepseekMLARocmForwardMixin:
         # draft extend); prefill shapes run faster as the two separate launches.
         # a monokernel plugin that ran q_nope @ w_kc hands q_nope_out in
         pre_qn = pre.get("q_nope_out") if pre is not None else None
+        if pre_qn is None and plugin is not None:
+            pre_qn = plugin.absorbed()
         fuse_bmm_rope_cache = (
             pre_qn is None
             and not q_replicate_active
