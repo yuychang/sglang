@@ -35,5 +35,13 @@ def test_the_switch_adds_its_rows_and_is_read_at_every_call(monkeypatch):
     assert _routes(own) == [a or b for a, b in zip(before[0], moved)]
 
 
+def test_the_rows_leave_decode_alone_and_do_not_overlap():
+    """Decode reaches 144 rows, and its graphs share the process with the prefill's."""
+    for shape, ranges in unquant_hip._K31_PREFILL_ROWS.items():
+        assert ranges[0][0] > 144, shape
+        assert all(first <= last for first, last in ranges), shape
+        assert all(a[1] < b[0] for a, b in zip(ranges, ranges[1:])), shape
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
