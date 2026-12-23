@@ -3,7 +3,7 @@ bypass it (Kimi-K3's, the DCP q-replicate q_b): the shapes hipBLASLt takes from 
 tuned table, and AITER's tuned FlyDSL kernel straight into caller storage."""
 
 import functools
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 
@@ -23,6 +23,21 @@ _HIPBLASLT_ROWS = {
     # Muse Spark TP4 QKV + output gate projection: 0.74-0.86x at 136-256 rows on MI355X, level from 320.
     (4608, 8192): (129, 256),
 }
+
+
+# A monokernel plugin's bf16 GEMM, (x, weight, out or None) -> the result, or None for the shapes it leaves to AITER.
+_plugin_gemm: Optional[Callable[..., Optional[torch.Tensor]]] = None
+
+
+def set_plugin_gemm(gemm: Callable[..., Optional[torch.Tensor]]) -> None:
+    global _plugin_gemm
+    _plugin_gemm = gemm
+
+
+def plugin_gemm(
+    x: torch.Tensor, weight: torch.Tensor, out: Optional[torch.Tensor] = None
+) -> Optional[torch.Tensor]:
+    return None if _plugin_gemm is None else _plugin_gemm(x, weight, out)
 
 
 @functools.lru_cache(maxsize=4096)
@@ -104,6 +119,8 @@ def a16w16_into(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> boo
         and not prefer_hipblaslt(x.shape[0], weight.shape[0], weight.shape[1])
     ):
         return False
+    if out.dtype == torch.bfloat16 and plugin_gemm(x, weight, out) is not None:
+        return True
     launch = _a16w16_flydsl_launch(x.shape[0], weight.shape[0], weight.shape[1])
     if launch is None:
         return False
@@ -132,6 +149,8 @@ def a16w16_tuned(x: torch.Tensor, weight: torch.Tensor) -> Optional[torch.Tensor
 def a16w16_tgemm(x: torch.Tensor, weight: torch.Tensor) -> Optional[torch.Tensor]:
     """``x @ weight.T`` through AITER's tuned bf16 table (tgemm) when it holds the shape
     and hipBLASLt is not faster there, else None."""
+    if (y := plugin_gemm(x, weight)) is not None:
+        return y
     if not (
         _use_aiter
         and _is_gfx95
