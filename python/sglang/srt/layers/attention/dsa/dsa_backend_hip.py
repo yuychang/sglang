@@ -59,6 +59,18 @@ def forward_triton_dcp_partial(
     pad = page_table_1.shape[0] - topk_length.shape[0]
     if pad > 0:  # padded rows (DP / attention-TP padding) select nothing
         topk_length = torch.nn.functional.pad(topk_length, (0, pad))
+    plugin = layer.__dict__.get("_mono_dsa")
+    if plugin is not None:
+        partial = plugin.attention(
+            q_nope=q_nope,
+            q_rope=q_rope,
+            kv=kv_cache,
+            slots=page_table_1,
+            lens=topk_length,
+            sm_scale=layer.scaling,
+        )
+        if partial is not None:
+            return partial
     # Each rank holds about 1/N of the global top-k; bound rows by their share.
     expected_topk = -(-page_table_1.shape[-1] // backend.attn_dcp_size)
     # gfx950: the MXFP8 opus port instead of Triton split-K for fp8_ds_mla decode
