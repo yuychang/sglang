@@ -1089,17 +1089,32 @@ def fp4_topk_paged(
     )
     # this rank's share of each row's length, built with the metadata
     local_lens = metadata.paged_mqa_ctx_lens_2d.view(-1)[:q_offset]
-    logits = fp4_index_hip.fp4_paged_mqa_logits(
-        query[:q_offset],
-        weights[:q_offset].squeeze(-1),
-        *buffers,
-        request_tables,
-        query_starts,
-        local_lens,
-        width,
-    )
+    query, weights = query[:q_offset], weights[:q_offset].squeeze(-1)
     # a monokernel plugin's launches for this layer's steps; each returns None where it does not apply
     plugin = indexer.__dict__.get("_mono_dsa")
+    logits = None
+    if plugin is not None:
+        keys, key_scale = buffers
+        logits = plugin.scores(
+            query=query.payload,
+            query_scale=query.scale,
+            weights=weights,
+            keys=keys,
+            key_scale=key_scale,
+            tables=request_tables,
+            starts=query_starts,
+            ends=local_lens,
+        )
+    if logits is None:
+        logits = fp4_index_hip.fp4_paged_mqa_logits(
+            query,
+            weights,
+            *buffers,
+            request_tables,
+            query_starts,
+            local_lens,
+            width,
+        )
     if plugin is not None:
         slots = plugin.topk(
             logits=logits,

@@ -303,6 +303,17 @@ def _gather_tp(obj: Any) -> list[Any]:
     return out
 
 
+def _set_expert_layout(*, model: torch.nn.Module, layout: Callable) -> None:
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+    from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+    for module in model.modules():
+        if isinstance(module, FusedMoE) and isinstance(
+            module.quant_method, Mxfp4MoEMethod
+        ):
+            module.quant_method.expert_layout = layout
+
+
 def monokernel_weights_iterator(
     *, model: torch.nn.Module, weights: Iterable[tuple[str, torch.Tensor]]
 ) -> Iterable[tuple[str, torch.Tensor]]:
@@ -316,7 +327,11 @@ def monokernel_weights_iterator(
         isa=device_isa(),
         model_type=getattr(model.config, "model_type", None),
     )
-    if spec is None or spec.load_tensor is None:
+    if spec is None:
+        return weights
+    if spec.expert_layout is not None:
+        _set_expert_layout(model=model, layout=spec.expert_layout)
+    if spec.load_tensor is None:
         return weights
     # the copies ride on the model from the loader to install_monokernel_forward
     copies = model.__dict__.setdefault("_mono_copies", {})

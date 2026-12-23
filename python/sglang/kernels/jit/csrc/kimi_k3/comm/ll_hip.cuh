@@ -4,8 +4,7 @@
 // {data0, flag, data1, flag} in one transaction; the receiver polls its own scratch until both
 // flags of its lines equal the epoch flag. No barrier: a line is rewritten two epochs later, by
 // which point its receiver has consumed it (the writer has since received the receiver's
-// next-epoch data). Scratch lives in uncached device memory exchanged over IPC (the meta buffer
-// tail of a dedicated aiter CustomAllreduce).
+// next-epoch data). Scratch lives in uncached device memory exchanged over IPC (k3_ll_comm_hip).
 
 #pragma once
 

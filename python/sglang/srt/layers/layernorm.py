@@ -881,7 +881,11 @@ class RMSNorm(BaseFusedOp):
                     residual_shape
                 )
             return output, residual_out
-        output = rms_norm(x, self.weight.data, self.variance_epsilon)
+        # a monokernel plugin's launch of this norm; None where it does not take x
+        plugin = self.__dict__.get("_mono_rms_norm")
+        output = None if plugin is None else plugin(x)
+        if output is None:
+            output = rms_norm(x, self.weight.data, self.variance_epsilon)
         if needs_reshape:
             output = output.reshape(original_shape)
         return output

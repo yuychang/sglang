@@ -33,7 +33,6 @@
 #include "../comm/ll_hip.cuh"
 #include "common_hip.cuh"
 #include <cstdint>
-#include <custom_all_reduce.cuh>  // AITER csrc/include: CustomAllreduce, Signal
 
 #ifndef USE_ROCM
 #error "kimi_k3/attn_res/read_hip.cuh is a wave64 (ROCm) kernel"
@@ -316,14 +315,15 @@ void launch(const Params& params, bool has_residual, bool write_bank, bool proje
 }
 
 struct K3AttnResReadKernel {
-  // The all-gather read over `comm`, the dedicated aiter CustomAllreduce* whose meta buffers
-  // hold the LL scratch. Each rank's slice is finished from the column tail's partials:
+  // The all-gather read over `scratch`: [8] int64 on the host, every rank's LL scratch as this
+  // process maps it (k3_ll_comm_hip). Each rank's slice is finished from the column tail's partials:
   // tail_part [7, T, H / 8], tail_sq [7, T], tail_shared [T, H] and, when has_residual,
   // residual = the tail's prefix [T, H] (same row stride); projected instead takes the slice's
   // bf16 GEMM as tail_part [T, H / 8] and ignores tail_sq. write_bank snapshots the stream
   // into bank[:, nvb].
   static void
-  run(int64_t comm,
+  run(const tvm::ffi::TensorView scratch,
+      int64_t rank,
       const tvm::ffi::TensorView residual,
       const tvm::ffi::TensorView bank,
       const tvm::ffi::TensorView cw,
@@ -392,14 +392,13 @@ struct K3AttnResReadKernel {
         .tail_eps = static_cast<float>(tail_eps),
     };
     TensorMatcher({kEpochs}).with_dtype<int32_t>().with_device(device).verify(epochs);
-    auto* communicator = reinterpret_cast<aiter::CustomAllreduce*>(comm);
-    RuntimeCheck(communicator->world_size_ == kWorld, "the all-gather read requires TP", kWorld);
-    params.rank = communicator->rank_;
+    TensorMatcher({kWorld}).with_dtype<int64_t>().with_device<kDLCPU>().verify(scratch);
+    RuntimeCheck(0 <= rank && rank < kWorld, "rank must be in [0, ", kWorld, "), got ", rank);
+    params.rank = static_cast<int32_t>(rank);
     for (int i = 0; i < kWorld; ++i) {
-      params.scratch[i] =
-          reinterpret_cast<uint4*>(reinterpret_cast<char*>(communicator->sg_.signals[i]) + sizeof(aiter::Signal));
+      params.scratch[i] = reinterpret_cast<uint4*>(static_cast<const int64_t*>(scratch.data_ptr())[i]);
     }
-    params.self_scratch = params.scratch[communicator->rank_];
+    params.self_scratch = params.scratch[rank];
     const DLDevice dev = device.unwrap();
     const int n = static_cast<int>(rows);
     switch (nvb) {

@@ -121,6 +121,7 @@ if _use_aiter:
 
     from sglang.srt.layers.quantization.unquant_hip import (
         a16w16_into,
+        plugin_gemm,
         prefer_hipblaslt,
     )
 
@@ -1200,6 +1201,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return F.linear(x, layer.weight, bias)
             if x.dim() == 2 and prefer_hipblaslt(x.shape[0], *layer.weight.shape):
                 return F.linear(x, layer.weight, bias)
+            if bias is None and (y := plugin_gemm(x, layer.weight)) is not None:
+                return y
             if (
                 _rowmajor_ok
                 and _is_gfx1250
