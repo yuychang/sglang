@@ -8,6 +8,9 @@ from typing import Optional
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.srt.utils.aiter import use_aiter
 
@@ -101,7 +104,9 @@ def _dma_aligned(t: torch.Tensor) -> bool:
 def prefer_hipblaslt(m: int, n: int, k: int) -> bool:
     """Whether this bf16 GEMM goes to hipBLASLt (torch.mm) rather than AITER's tuned table."""
     ranges = [_HIPBLASLT_ROWS[n, k]] if (n, k) in _HIPBLASLT_ROWS else []
-    if k31_prefill_on_hipblaslt:
+    # Prefill graphs keep the table: hipBLASLt's launches make their pool 1 GiB larger and save
+    # at most 1.2 ms a replay.
+    if k31_prefill_on_hipblaslt and not is_in_breakable_cuda_graph():
         ranges.extend(_K31_PREFILL_ROWS.get((n, k), ()))
     return _is_gfx95 and any(first <= m <= last for first, last in ranges)
 

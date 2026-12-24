@@ -5,6 +5,9 @@ import sys
 import pytest
 
 from sglang.srt.layers.quantization import unquant_hip
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    enable_breakable_cuda_graph,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -33,6 +36,19 @@ def test_the_switch_adds_its_rows_and_is_read_at_every_call(monkeypatch):
     moved = [145 <= m <= 1024 or m >= 2048 for m in ROWS]
     assert _routes(other) == moved
     assert _routes(own) == [a or b for a, b in zip(before[0], moved)]
+
+
+def test_prefill_graphs_keep_the_table(monkeypatch):
+    """hipBLASLt in the captured prefill makes the graphs' pool 1 GiB larger; large prefills run outside them."""
+    shape = (3584, 7168)
+    monkeypatch.setattr(unquant_hip, "_is_gfx95", True)
+    monkeypatch.setattr(unquant_hip, "k31_prefill_on_hipblaslt", False)
+    before = _routes(shape)
+    monkeypatch.setattr(unquant_hip, "k31_prefill_on_hipblaslt", True)
+    assert _routes(shape) != before
+    with enable_breakable_cuda_graph():
+        assert _routes(shape) == before
+    assert _routes(shape) != before
 
 
 def test_the_rows_leave_decode_alone_and_do_not_overlap():
