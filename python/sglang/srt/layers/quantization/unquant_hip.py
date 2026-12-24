@@ -28,10 +28,10 @@ _HIPBLASLT_ROWS = {
     (4608, 8192): (129, 256),
 }
 # Kimi-K3.1 TP8's other prefill GEMMs, (N, K) -> the row ranges hipBLASLt takes while k31_prefill_on_hipblaslt is
-# set: no slower than AITER's table on MI355X, measured up to 12288 rows. In the gaps AITER is over 2% faster at a
+# set: no slower than AITER's table on MI355X, measured up to 16384 rows. In the gaps AITER is over 2% faster at a
 # size it was tuned for, mostly powers of two. Decode rows keep the table.
 _K31_PREFILL_ROWS: dict[tuple[int, int], tuple[tuple[int, int], ...]] = {
-    (32, 7168): ((512, 1 << 30),),
+    (32, 7168): ((512, 12288),),
     (1024, 7168): ((384, 1 << 30),),
     (1536, 7168): ((512, 512), (1024, 1 << 30)),
     (2112, 7168): ((768, 1 << 30),),
@@ -39,14 +39,14 @@ _K31_PREFILL_ROWS: dict[tuple[int, int], tuple[tuple[int, int], ...]] = {
     # the KDA in_proj: AITER is 2-14% slower from 5120 to 12288 rows and 5% faster at 16384, nothing measured between
     (6144, 7168): ((145, 12288),),
     (6288, 7168): ((145, 384), (768, 1536), (2560, 3072)),
-    (8448, 7168): ((145, 1 << 30),),
+    (8448, 7168): ((145, 12288),),
     (4096, 1536): ((768, 1 << 30),),
     (7168, 1536): ((145, 1536), (2560, 3072), (6144, 1 << 30)),
     (18432, 1536): ((145, 2560), (6144, 1 << 30)),
     (896, 3584): ((512, 1 << 30),),
     (7168, 3584): ((145, 1536), (2560, 3072), (6144, 1 << 30)),
     (7168, 768): ((512, 768), (1280, 1536), (2560, 4096), (8192, 8192)),
-    (7168, 4224): ((384, 1536), (2560, 3072), (6144, 1 << 30)),
+    (7168, 4224): ((384, 1536), (2560, 3072), (6144, 12288)),
     (3072, 512): ((145, 192), (1280, 1 << 30)),
 }
 # read at every call
