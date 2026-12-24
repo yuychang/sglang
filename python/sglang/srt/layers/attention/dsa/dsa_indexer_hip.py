@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import logging
-from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
 
 import msgspec
 import torch
@@ -518,6 +518,35 @@ def _fp8_ds_mla_layer_buffer(
         return None
     inner_pool.detect_mla_write_oob(loc, "set_mla_kv_buffer (MLA, FP4 front)")
     return kv_buffer, inner_pool.kv_scale_ue8m0, *inner_pool.fp8_ds_mla_write_dcp()
+
+
+def fp4_index_front_targets(
+    *, indexer, forward_batch, layer_id: int, mla_rows: Fp8DsMlaRows
+) -> Optional[Dict[str, torch.Tensor]]:
+    """What ``fp4_index_front_prenorm`` would read and store for this layer, for a launch
+    that does it in its place; None when it would decline, its KV store included."""
+    from sglang.srt.layers.attention.dsa.dsa_indexer import _index_k_dcp
+    from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+
+    loc = forward_batch.out_cache_loc
+    if _index_k_dcp()[0] != 1 or not fuse_fp4_index_front(
+        indexer, forward_batch, num_rows=loc.shape[0], device=loc.device
+    ):
+        return None
+    pool = get_token_to_kv_pool()
+    store = _fp8_ds_mla_layer_buffer(pool, layer_id, mla_rows, loc)
+    # (buffer, scales as ue8m0, DCP world, DCP rank)
+    if store is None or store[1:] != (True, 1, 0):
+        return None
+    k_payload, k_scale = pool.get_index_k_fp4_buffers(layer_id)
+    return {
+        "k_nw": indexer.k_norm.weight,
+        "k_nb": indexer.k_norm.bias,
+        "loc": loc,
+        "k_payload": k_payload,
+        "k_scale": k_scale,
+        "kv": store[0],
+    }
 
 
 def fp4_index_front_prenorm(

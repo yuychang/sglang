@@ -10,7 +10,7 @@ The BMM absorb steps stay module level to keep ROCm kernel selection localized.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 import torch
 
@@ -21,7 +21,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
-from sglang.srt.layers.attention.dsa import dsa_fused_front_hip
+from sglang.srt.layers.attention.dsa import dsa_fused_front_hip, dsa_indexer_hip
 from sglang.srt.layers.attention.dsa.dcp_a2a_comm_hip import (
     dcp_a2a_lse_reduce_or_fallback_hip,
 )
@@ -558,6 +558,39 @@ def _indexer_front_mla_rows(
     ):
         return None
     return Fp8DsMlaRows(k_nope=k_nope, k_rope=latent_cache[..., attn.kv_lora_rank :])
+
+
+def mono_front_targets(
+    *, attn: DeepseekV2AttentionMLA, forward_batch: ForwardBatch, pre: dict
+) -> Optional[Dict[str, torch.Tensor]]:
+    """Where a monokernel's projection front may store what the indexer's FP4 front stores
+    next: the index keys and the KV rows. ``pre``: its outputs, as ``_mono_pre`` holds
+    them. A front that stored them hands its packed query to the indexer (``packed``).
+    None when SGLang's own launch would decline any of it."""
+    q = pre["q"].view(-1, attn.num_local_heads, attn.qk_head_dim)
+    replicated = attn.is_dcp_q_replicate_phase(forward_batch) and attn._dcp_q_replicated()
+    mla_rows = _indexer_front_mla_rows(
+        attn,
+        forward_batch,
+        pre["k_nope"],
+        pre["latent"],
+        attn._pack_q8_for_asm(replicated, q),
+    )
+    prologue = attn.indexer.rocm_nope_prologue
+    if (
+        mla_rows is None
+        or prologue is None
+        or not prologue.applies(
+            q, forward_batch, in_graph_split_op=False, weights_proj_lora=False
+        )
+    ):
+        return None
+    return dsa_indexer_hip.fp4_index_front_targets(
+        indexer=attn.indexer,
+        forward_batch=forward_batch,
+        layer_id=attn.layer_id,
+        mla_rows=mla_rows,
+    )
 
 
 def _dcp_fused_kv_write_matches_pool() -> bool:
