@@ -72,6 +72,9 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla import (
     _select_local_dcp_heads_for_autotune,
 )
+from sglang.srt.models.deepseek_common.attention_forward_methods.forward_methods import (
+    AttnForwardMethod,
+)
 from sglang.srt.models.deepseek_common.utils import (
     FORWARD_ABSORB_CORE_ATTENTION_BACKENDS,
     _is_block_scale_fp8,
@@ -567,6 +570,9 @@ def mono_front_targets(
     next: the index keys and the KV rows. ``pre``: its outputs, as ``_mono_pre`` holds
     them. A front that stored them hands its packed query to the indexer (``packed``).
     None when SGLang's own launch would decline any of it."""
+    # The front runs before the layer's forward, which sets current_attention_backend.
+    if attn.dispatch_attn_forward_method(forward_batch) != AttnForwardMethod.MLA_ROCM:
+        return None
     q = pre["q"].view(-1, attn.num_local_heads, attn.qk_head_dim)
     replicated = attn.is_dcp_q_replicate_phase(forward_batch) and attn._dcp_q_replicated()
     mla_rows = _indexer_front_mla_rows(
