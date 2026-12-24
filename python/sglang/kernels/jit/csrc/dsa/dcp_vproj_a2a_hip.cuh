@@ -28,6 +28,7 @@ namespace dcp_vproj_a2a_hip {
 using dcp_a2a_hip::float_to_bf16_rne;
 using dcp_a2a_hip::kWave;
 using dcp_a2a_hip::kWorld;
+using dcp_a2a_hip::wait_stores;
 
 using bf16x8 = __bf16 __attribute__((ext_vector_type(8)));
 using fp32x4 = float __attribute__((ext_vector_type(4)));
@@ -105,13 +106,6 @@ SGL_DEVICE void store_sys(T* dst, T v) {
 template <class T>
 SGL_DEVICE T load_sys(const T* src) {
   return __hip_atomic_load(src, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-}
-
-// Waits for the acknowledgement of the wave's stores.
-SGL_DEVICE void wait_stores() {
-  asm volatile("" ::: "memory");
-  __builtin_amdgcn_s_waitcnt(0x0f70);  // vmcnt(0), other counters untouched
-  asm volatile("" ::: "memory");
 }
 
 // ---- projection

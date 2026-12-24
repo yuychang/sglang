@@ -69,6 +69,14 @@ SGL_DEVICE uint32_t next_flag(const int32_t* epochs, int bid) {
   return f == 0u ? 2u : f;
 }
 
+// Waits for the acknowledgement of the wave's stores. __syncthreads() does not:
+// its fences have workgroup scope, for which gfx950 waits on LDS alone.
+SGL_DEVICE void wait_stores() {
+  asm volatile("" ::: "memory");
+  __builtin_amdgcn_s_waitcnt(0x0f70);  // vmcnt(0), other counters untouched
+  asm volatile("" ::: "memory");
+}
+
 SGL_DEVICE void unpack_bf16x8(uint4 w, float out[8]) {
   const uint32_t ws[4] = {w.x, w.y, w.z, w.w};
 #pragma unroll
@@ -132,7 +140,8 @@ __global__ __launch_bounds__(kThreads) void dcp_a2a_lse_kernel(const Params p) {
     }
   }
 
-  // Synchronize waves in CTA, then release/acquire barrier across 8 peers for CTA `bid`.
+  // Every wave's stores finish, then a release/acquire barrier across 8 peers for CTA `bid`.
+  wait_stores();
   __syncthreads();
   if (tid < kWorld && tid != p.rank) {
     __hip_atomic_store(&p.flags[tid][bid * kWorld + p.rank], flag, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
