@@ -63,7 +63,9 @@ def _check_gather_tail_read(comm, rank):
 def _check_rank(rank):
     from sglang.kernels.ops.communication.k3_ll_comm_hip import create_ll_comm
 
-    comm = create_ll_comm(dist.new_group(backend="gloo"), torch.device(f"cuda:{rank}"))
+    device = torch.device(f"cuda:{rank}")
+    with device:  # as the model loader calls it
+        comm = create_ll_comm(dist.new_group(backend="gloo"), device)
     assert comm is not None, "create_ll_comm returned None"
     with torch.inference_mode():
         _check_gather_tail_read(comm, rank)

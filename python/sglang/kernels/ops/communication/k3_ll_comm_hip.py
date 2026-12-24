@@ -59,7 +59,8 @@ def create_ll_comm(cpu_group, device: torch.device) -> Optional[LLComm]:
     comm = CustomAllreduce(cpu_group, device, max_size=(SCRATCH_BYTES + 1) // 2)
     if comm.disabled or comm.world_size != WORLD_SIZE:
         return None
-    scratch = torch.empty(WORLD_SIZE, dtype=torch.int64)
+    # the model loader builds with the GPU as default device
+    scratch = torch.empty(WORLD_SIZE, dtype=torch.int64, device="cpu")
     _aiter_scratch().addresses(comm._ptr, scratch)
     epochs = torch.zeros(MAX_ROWS, dtype=torch.int32, device=device)
     return LLComm(scratch, comm.rank, epochs, comm)
