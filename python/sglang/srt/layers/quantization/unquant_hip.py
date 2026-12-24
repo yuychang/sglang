@@ -33,8 +33,8 @@ _K31_PREFILL_ROWS: dict[tuple[int, int], tuple[tuple[int, int], ...]] = {
     (1536, 7168): ((512, 512), (1024, 1 << 30)),
     (2112, 7168): ((768, 1 << 30),),
     (3584, 7168): ((1280, 1536), (2560, 3072), (12288, 1 << 30)),
-    # the KDA in_proj, on AITER from 4097 rows: 2-14% slower there up to 12288 rows, 5% faster at 16384
-    (6144, 7168): ((145, 1 << 30),),
+    # the KDA in_proj: AITER is 2-14% slower from 5120 to 12288 rows and 5% faster at 16384, nothing measured between
+    (6144, 7168): ((145, 12288),),
     (6288, 7168): ((145, 384), (768, 1536), (2560, 3072)),
     (8448, 7168): ((145, 1 << 30),),
     (4096, 1536): ((768, 1 << 30),),
