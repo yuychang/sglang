@@ -8,6 +8,9 @@ from typing import Callable, Optional
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.srt.utils.aiter import use_aiter
 
@@ -33,6 +36,8 @@ _K31_PREFILL_ROWS: dict[tuple[int, int], tuple[tuple[int, int], ...]] = {
     (1536, 7168): ((512, 512), (1024, 1 << 30)),
     (2112, 7168): ((768, 1 << 30),),
     (3584, 7168): ((1280, 1536), (2560, 3072), (12288, 1 << 30)),
+    # the KDA in_proj: AITER is 2-14% slower from 5120 to 12288 rows and 5% faster at 16384, nothing measured between
+    (6144, 7168): ((145, 12288),),
     (6288, 7168): ((145, 384), (768, 1536), (2560, 3072)),
     (8448, 7168): ((145, 1 << 30),),
     (4096, 1536): ((768, 1 << 30),),
@@ -114,7 +119,9 @@ def _dma_aligned(t: torch.Tensor) -> bool:
 def prefer_hipblaslt(m: int, n: int, k: int) -> bool:
     """Whether this bf16 GEMM goes to hipBLASLt (torch.mm) rather than AITER's tuned table."""
     ranges = [_HIPBLASLT_ROWS[n, k]] if (n, k) in _HIPBLASLT_ROWS else []
-    if k31_prefill_on_hipblaslt:
+    # Prefill graphs keep the table: hipBLASLt's launches make their pool 1 GiB larger and save
+    # at most 1.2 ms a replay.
+    if k31_prefill_on_hipblaslt and not is_in_breakable_cuda_graph():
         ranges.extend(_K31_PREFILL_ROWS.get((n, k), ()))
     return _is_gfx95 and any(first <= m <= last for first, last in ranges)
 
