@@ -38,6 +38,7 @@ not the per-rank group membership logic.
 from __future__ import annotations
 
 import sys
+from contextlib import nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -739,6 +740,35 @@ def _run_variable_collectives_gloo(rank, init_method):
         if comm is not None:
             comm.destroy()
         dist.destroy_process_group()
+
+
+def test_plugin_collectives_answer_first_and_may_decline():
+    """A plugin's kernels take a call or leave it. A call they leave, and a gather along
+    another dim than the last, must still reach the group's own communicators."""
+    group = parallel_state.GroupCoordinator.__new__(parallel_state.GroupCoordinator)
+    group.world_size = 2
+    group.hpu_communicator = SimpleNamespace(
+        disabled=False, all_reduce=Mock(return_value="own sum")
+    )
+    plugin = SimpleNamespace(
+        all_reduce=Mock(return_value="sum"), all_gather=Mock(return_value="rows")
+    )
+    group.plugin_collectives = plugin
+    x = torch.empty((4, 8), device="meta")
+    assert group.all_reduce(x) == "sum"
+    plugin.all_reduce.return_value = None
+    assert group.all_reduce(x) == "own sum"
+
+    group.hpu_communicator = None
+    group.is_allocation_symmetric = Mock(return_value=False)
+    group.use_symmetric_memory = lambda *args, **kwargs: nullcontext()
+    group.all_gather_into_tensor = Mock()
+    assert group.all_gather(x, dim=-1) == "rows"
+    group.all_gather_into_tensor.assert_not_called()
+    assert group.all_gather(x, dim=0).shape == (8, 8)
+    plugin.all_gather.assert_called_once()
+    plugin.all_gather.return_value = None
+    assert group.all_gather(x, dim=1).shape == (4, 16)
 
 
 def test_variable_collectives_on_gloo(tmp_path):

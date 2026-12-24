@@ -399,6 +399,9 @@ class GroupCoordinator:
     ca_comm: Optional[Any]  # Custom allreduce communicator
     torch_symm_mem_comm: Optional[Any]  # Torch symm mem communicator
     mq_broadcaster: Optional[Any]  # shared memory broadcaster
+    # A monokernel plugin's all_reduce(x) and all_gather(x) along the last dim, asked before
+    # every communicator above: each returns the result, or None for a call it leaves to them.
+    plugin_collectives: Optional[Any] = None
 
     def __init__(
         self,
@@ -822,6 +825,11 @@ class GroupCoordinator:
             else:
                 torch.distributed.all_reduce(input_, group=self.device_group)
             return input_
+
+        if self.plugin_collectives is not None:
+            output = self.plugin_collectives.all_reduce(input_)
+            if output is not None:
+                return output
 
         if self.hpu_communicator is not None and not self.hpu_communicator.disabled:
             return self.hpu_communicator.all_reduce(input_)
@@ -1598,6 +1606,10 @@ class GroupCoordinator:
         if dim < 0:
             # Convert negative dim to positive.
             dim += input_.dim()
+        if self.plugin_collectives is not None and dim == input_.dim() - 1:
+            output = self.plugin_collectives.all_gather(input_)
+            if output is not None:
+                return output
         input_size = input_.size()
         # NOTE: we have to use concat-style all-gather here,
         # stack-style all-gather has compatibility issues with
