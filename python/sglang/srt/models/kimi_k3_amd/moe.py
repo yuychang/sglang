@@ -89,6 +89,11 @@ def _hip_moe_side_stream(device: torch.device) -> torch.cuda.Stream:
     return torch.cuda.Stream(device=device)
 
 
+@cache
+def _priority_moe_stream(device: torch.device) -> torch.cuda.Stream:
+    return torch.cuda.Stream(device=device, priority=-1)
+
+
 def _run_on_side_stream(
     side_stream: Optional[torch.cuda.Stream], collective: Callable[[], None]
 ) -> None:
@@ -106,7 +111,10 @@ def _eager_side_stream() -> Optional[torch.cuda.Stream]:
     """The MoE side stream in eager batches; None under (breakable) graph capture."""
     if torch.cuda.is_current_stream_capturing() or is_in_breakable_cuda_graph():
         return None
-    return _hip_moe_side_stream(torch.cuda.current_stream().device)
+    device = torch.cuda.current_stream().device
+    if envs.SGLANG_ENABLE_K31_PRIORITY_STREAM.get():
+        return _priority_moe_stream(device)
+    return _hip_moe_side_stream(device)
 
 
 def _vector_aligned(t: torch.Tensor) -> bool:
@@ -124,6 +132,7 @@ class KimiK3MoEHip:
 
     def __init__(self, moe: KimiK3MoE) -> None:
         self.moe = moe
+        self.prefill_experts: Optional[Callable] = None
         # Set post-load by prepare_paths; the defaults keep every path off.
         # This rank's columns of the replicated routed up_proj, used for batches of at
         # least _UP_PROJ_COLUMN_SPLIT_MIN_TOKENS tokens.
@@ -136,6 +145,7 @@ class KimiK3MoEHip:
         # Whether shard_front runs this layer's front on row shards, and what
         # shard_front gathered for the forward after it.
         self._row_front_on = False
+        self._early_shared: Optional[tuple[torch.Tensor, torch.Tensor]] = None
         self.row_front_out: Optional[tuple] = None
         # Set by link_row_sharded_stream_hip when every later layer reads a stream
         # left on row shards (SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_STREAM, PP1).
@@ -330,7 +340,15 @@ class KimiK3MoEHip:
         moe = self.moe
         return (
             _is_gfx95
-            and num_tokens >= _ROW_SHARDED_TAIL_MIN_TOKENS
+            and (
+                num_tokens >= _ROW_SHARDED_TAIL_MIN_TOKENS
+                or (
+                    num_tokens >= 512
+                    and moe.tp_size == 8
+                    and moe.moe_hidden_size == 3584
+                    and num_tokens >= envs.SGLANG_OPT_K31_ROW_MIN_TOKENS.get()
+                )
+            )
             and moe.tp_size > 1
             and has_prefix
             and not k3_ar_fusion.enabled()
@@ -420,6 +438,40 @@ class KimiK3MoEHip:
             return
         self._row_front_on = True
 
+    def _prefetch_shared(self, num_tokens: int) -> None:
+        minimum = self._a8w4_moe_min_tokens
+        if not (
+            self._row_front_on
+            and self.moe.tp_size == 8
+            and minimum is not None
+            and minimum <= num_tokens <= self._a8w4_moe_max_tokens
+        ):
+            return
+        shared = self.moe.shared_experts
+        gate, up = shared.gate_up_proj.weight.chunk(2)
+        down = shared.down_proj.weight
+        assert gate.shape == (768, 7168) and down.shape == (7168, 768)
+        assert gate.dtype == down.dtype == torch.bfloat16
+        assert self._early_shared is None
+        group = get_parallel().tp_group
+        bank = gate.new_empty(3, 6144, 7168)
+        reordered = down.new_empty(7168, 8, 768)
+
+        def fetch():
+            group.all_gather_into_tensor(bank[0], gate)
+            group.all_gather_into_tensor(bank[1], up)
+            group.all_gather_into_tensor(bank[2].view(-1, 768), down)
+            reordered.copy_(bank[2].view(8, 7168, 768).transpose(0, 1))
+
+        _run_on_side_stream(_eager_side_stream(), fetch)
+        self._early_shared = bank[:2].flatten(0, 1), reordered.flatten(1)
+
+    def join_early_shared(self) -> None:
+        if self._early_shared is not None:
+            side = _eager_side_stream()
+            assert side is not None
+            torch.cuda.current_stream().wait_stream(side)
+
     def shard_front(self, normed: torch.Tensor, num_tokens: int) -> bool:
         """The row-sharded batch's front on this rank's padded rows of the
         normed FFN input: router top-k and latent from the merged front weight.
@@ -443,11 +495,14 @@ class KimiK3MoEHip:
         tp_group = get_parallel().tp_group
         side_stream = _eager_side_stream()
         # the TP-sharded shared experts read every row; gathered under the front GEMM
-        normed_all = normed.new_empty(moe.tp_size * normed.shape[0], normed.shape[1])
-        _run_on_side_stream(
-            side_stream,
-            lambda: tp_group.all_gather_into_tensor(normed_all, normed.contiguous()),
-        )
+        if self._early_shared is None:
+            normed_all = normed.new_empty(moe.tp_size * normed.shape[0], normed.shape[1])
+            _run_on_side_stream(
+                side_stream,
+                lambda: tp_group.all_gather_into_tensor(normed_all, normed.contiguous()),
+            )
+        else:
+            normed_all = normed
         fused = _k3_bf16_gemm(
             normed, moe._front_w[moe._front_sizes[0] :], out_dtype=torch.float32
         )
@@ -503,30 +558,43 @@ class KimiK3MoEHip:
         rows = normed.shape[0]
         tp_group = get_parallel().tp_group
         side_stream = _eager_side_stream()
-        # fp32 gate_up into the SiTU, as the fused front feeds it
-        gate_up = _k3_bf16_gemm(
-            normed_all,
-            moe.shared_experts.gate_up_proj.weight,
-            out_dtype=torch.float32,
-        )
-        shared_rows = _k3_bf16_gemm(
-            moe.shared_experts.act_fn(gate_up),
-            moe.shared_experts.down_proj.weight,
-        )
+        early = self._early_shared
+        self._early_shared = None
+        if early is None:
+            gate_weight = moe.shared_experts.gate_up_proj.weight
+            down_weight = moe.shared_experts.down_proj.weight
+            gate_up = _k3_bf16_gemm(normed_all, gate_weight, out_dtype=torch.float32)
+            shared_rows = _k3_bf16_gemm(moe.shared_experts.act_fn(gate_up), down_weight)
+        else:
+            gate_weight, down_weight = early
+            gate_up = torch.mm(normed, gate_weight.t(), out_dtype=torch.float32)
+            shared_rows = torch.mm(moe.shared_experts.act_fn(gate_up), down_weight.t())
         if side_stream is not None:
             # the packed gather
             torch.cuda.current_stream().wait_stream(side_stream)
         del packed
-        shared = shared_rows.new_empty(rows, shared_rows.shape[1])
-        _run_on_side_stream(
-            side_stream, lambda: tp_group.reduce_scatter_tensor(shared, shared_rows)
-        )
+        if early is None:
+            shared = shared_rows.new_empty(rows, shared_rows.shape[1])
+            _run_on_side_stream(
+                side_stream, lambda: tp_group.reduce_scatter_tensor(shared, shared_rows)
+            )
+        else:
+            shared = shared_rows
         a_all, scale_all, topk_all = packed_all[:num_tokens].split(widths, dim=-1)
         topk_all = topk_all.contiguous().view(torch.float32)
         top_k = topk_all.shape[1] // 2
         a_mx = (a_all.contiguous(), scale_all.contiguous())
         topk_ids = topk_all[:, :top_k].contiguous().view(torch.int32)
         topk_weights = topk_all[:, top_k:].contiguous()
+        if self.prefill_experts is not None:
+            latent = self.prefill_experts(
+                self, a_mx, topk_ids, topk_weights, normed, tp_group, side_stream,
+                capturing=side_stream is None or get_is_capture_mode() or is_in_full_prefill_graph(),
+            )
+            if latent is not None:
+                if side_stream is not None:
+                    torch.cuda.current_stream().wait_stream(side_stream)
+                return self._row_tail(latent, shared, num_tokens, prefix_sum)
         latent_rows = normed.new_empty(rows * moe.tp_size, moe.moe_hidden_size)
         # bf16 rows of the latent's shape; the experts read a_mx instead
         latent_shape = normed.new_empty(1, 1).expand(num_tokens, moe.moe_hidden_size)
@@ -817,6 +885,19 @@ def attend_on_rows(layer, hidden_states: torch.Tensor, forward_batch):
     if attend is None or not layer._mono_rows.takes_batch(forward_batch):
         if rows is not None:
             hidden_states = gather_row_shards(rows, num_tokens)
+        if (
+            12288 <= num_tokens <= 16384
+            and envs.SGLANG_ENABLE_K31_EARLY_SHARED.get()
+            and layer.use_attn_residuals
+            and layer._row_shards is not None
+            and layer._row_shards(num_tokens)
+            and not torch.cuda.is_current_stream_capturing()
+            and not is_in_breakable_cuda_graph()
+        ):
+            from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention
+
+            if isinstance(layer.self_attn, KimiK3DeltaAttention):
+                layer.mlp._hip._prefetch_shared(num_tokens)
         return hidden_states, None
     if rows is None:
         # a dense layer before this one leaves the stream on every row
@@ -834,6 +915,16 @@ def attend_completing_rows(layer, hidden_states: torch.Tensor, **kwargs):
     """The attention of a batch whose o_proj a monokernel plugin (``_mono_rows``)
     runs on this rank's rows alone, or None."""
     num_tokens = hidden_states.shape[0]
+    if (
+        num_tokens == 4096
+        and envs.SGLANG_ENABLE_K31_GRAPH_O_PROJ.get()
+        and layer.__dict__.get("_mono_rows") is not None
+        and hasattr(layer._mono_rows, "graph_o_proj")
+        and layer._row_shards(num_tokens)
+    ):
+        core = layer.self_attn.forward_pre_o_proj(hidden_states=hidden_states, **kwargs)
+        rows = layer._mono_rows.graph_o_proj(core, get_parallel().tp_group)
+        return _complete_rows(layer, rows, num_tokens)
     o_proj = _rows_plugin(layer, num_tokens, "o_proj")
     if o_proj is None:
         return None
@@ -898,6 +989,13 @@ def _ll_comm() -> Optional[LLComm]:
         parallel.tp_group.cpu_group,
         torch.device("cuda", torch.cuda.current_device()),
     )
+
+
+def use_prefill_experts(model, dispatch: Callable) -> None:
+    for layer in model.layers[model.start_layer : model.end_layer]:
+        hip = _moe_hip(layer)
+        if hip is not None:
+            hip.prefill_experts = dispatch
 
 
 def use_ll_comm(model, comm: LLComm) -> None:

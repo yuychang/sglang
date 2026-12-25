@@ -23,6 +23,7 @@ from sglang.srt.layers.attention.linear.kda_prefill_graph import (
     KDAPrefillTrackRows,
     build_track_rows,
     kda_extend_in_graph,
+    use_k31_planes,
 )
 from sglang.srt.layers.attention.linear.kernels.kda_flashinfer import (
     FlashInferKDAKernel,
@@ -1287,14 +1288,17 @@ class KDAAttnBackend(MambaAttnBackendBase):
         cache_indices: torch.Tensor,
         block_table: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return Q/K/V, using contiguous planes for equal-width FlashInfer prefill."""
+        """Return Q/K/V, using contiguous planes when the prefill kernel needs them."""
         graph_kwargs = {} if block_table is None else {"block_table": block_table}
         # Depthwise conv is channel-independent, so one packed call over the
         # full qkv width matches the decode path and saves two kernel launches.
         split_size = (
             layer.q_dim
-            if self.kernel_dispatcher.prefill_backend.is_flashinfer()
-            and layer.q_dim == layer.k_dim == layer.v_dim
+            if (
+                self.kernel_dispatcher.prefill_backend.is_flashinfer()
+                and layer.q_dim == layer.k_dim == layer.v_dim
+            )
+            or use_k31_planes(layer, mixed_qkv)
             else 0
         )
         conv_output = causal_conv1d_fn(

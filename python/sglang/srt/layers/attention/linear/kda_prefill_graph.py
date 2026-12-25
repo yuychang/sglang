@@ -44,12 +44,14 @@ from sglang.kernels.ops.mamba.kda_prefill_track import (
     kda_track_conv_window,
     kda_track_ssm_state,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kda_flashinfer_prefill_graph import (
     FlashInferKDAPrefillGraph,
 )
 from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
     build_prefill_track_plan,
 )
+from sglang.srt.utils.device import is_gfx95_supported
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.linear.kda_backend import KDAKernelDispatcher
@@ -60,6 +62,17 @@ KDA_CHUNK_SIZE = 64
 # Chunk index of padded chunk_indices rows: past the end of any sequence, so
 # every varlen chunk kernel returns on its `i_t * BT >= T` guard.
 _PAD_CHUNK = 1 << 20
+
+
+def use_k31_planes(layer: RadixLinearAttention, mixed_qkv: torch.Tensor) -> bool:
+    return (
+        envs.SGLANG_OPT_K31_KDA_PLANES.get()
+        and is_gfx95_supported()
+        and layer.q_dim == layer.k_dim == layer.v_dim == 1536
+        and 1024 <= mixed_qkv.shape[0] <= 16384
+        and mixed_qkv.dtype == torch.bfloat16
+        and layer.conv_weights.dtype == torch.float32
+    )
 
 
 class KDAPrefillTrackRows(msgspec.Struct, frozen=True):
@@ -351,7 +364,8 @@ def kda_extend_in_graph(
 
     split_size = (
         layer.q_dim
-        if meta.flashinfer is not None and layer.q_dim == layer.k_dim == layer.v_dim
+        if (meta.flashinfer is not None and layer.q_dim == layer.k_dim == layer.v_dim)
+        or use_k31_planes(layer, mixed_qkv)
         else 0
     )
     conv_output = causal_conv1d_fn(

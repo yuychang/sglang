@@ -2078,6 +2078,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         seq_len_sum = torch.sum(indexer_seq_lens_cpu).item()
         max_seq_len = torch.max(indexer_seq_lens_cpu).item()
         if self.fp4_index_k:
+            plugin = self.__dict__.get("_mono_fp4_prefill")
+            if plugin is not None and plugin(
+                forward_batch, metadata, block_tables, q_fp8, weights, topk_result
+            ):
+                return topk_result
             # MXFP4 keys of every DCP rank, staged into pages, in kv_fp8's place
             kv_fp8 = dsa_indexer_hip.fp4_dcp_gather_index_k(
                 layer_id, metadata, block_tables, indexer_seq_lens_cpu

@@ -1140,8 +1140,14 @@ def fp4_topk_paged(
 
 
 def fp4_dcp_gather_index_k(
-    layer_id: int, metadata, block_tables: torch.Tensor, seq_lens_cpu: torch.Tensor
+    layer_id: int,
+    metadata,
+    block_tables: torch.Tensor,
+    seq_lens_cpu: torch.Tensor,
+    *,
+    raw_rows: bool = False,
 ):
+    """Gather index keys, optionally returning packed rows before page staging."""
     from sglang.kernels.ops.attention.dsa import fp4_index_hip
     from sglang.srt.layers.attention.dsa.dsa_dcp_sharded_hip import (
         dcp_gather_plans,
@@ -1161,7 +1167,7 @@ def fp4_dcp_gather_index_k(
             int(seq_lens_cpu.sum()),
             max_len,
         )
-        return fp4_index_hip.stage_fp4_index_k_rows(rows)
+        return rows if raw_rows else fp4_index_hip.stage_fp4_index_k_rows(rows)
     local_lens_cpu = get_dcp_lens(seq_lens_cpu, dcp_size, dcp_rank)
     rows = fp4_index_hip.gather_fp4_index_k_rows(
         *get_token_to_kv_pool().get_index_k_fp4_buffers(layer_id),
@@ -1170,9 +1176,10 @@ def fp4_dcp_gather_index_k(
         int(local_lens_cpu.sum()),
         max(int(local_lens_cpu.max()), 1),
     )
-    return fp4_index_hip.stage_fp4_index_k_rows(
-        dcp_gather_request_rows(rows, seq_lens_cpu, plans=dcp_gather_plans(metadata))
+    gathered = dcp_gather_request_rows(
+        rows, seq_lens_cpu, plans=dcp_gather_plans(metadata)
     )
+    return gathered if raw_rows else fp4_index_hip.stage_fp4_index_k_rows(gathered)
 
 
 def fp4_logits_plans(metadata) -> Optional[dict]:

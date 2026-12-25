@@ -1205,6 +1205,9 @@ class Envs:
     SGLANG_USE_GLUON_DSA_PREFILL_LOGITS = EnvBool(False)
     # Kimi-K3 gfx950 prefill: the MoE front on row shards, shared experts TP-sharded
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_ROUTED_FRONT = EnvBool(False)
+    SGLANG_ENABLE_K31_EARLY_SHARED = EnvBool(False)
+    SGLANG_ENABLE_K31_PRIORITY_STREAM = EnvBool(False)
+    SGLANG_OPT_K31_ROW_MIN_TOKENS = EnvInt(4096)
     # Kimi-K3 gfx950 prefill: leave the stream on each rank's rows after the row-sharded tail
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_STREAM = EnvBool(False)
     # DCP8 decode: V projection, exchange and LSE combine in one launch
@@ -2255,6 +2258,7 @@ class Envs:
     # breaking the graph at every KDA layer (layers/attention/linear/
     # kda_prefill_graph.py); this kill-switch restores the eager break.
     SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND = EnvBool(False)
+    SGLANG_OPT_K31_KDA_PLANES = EnvBool(False)
     # Sequences a captured KDA extend bucket accepts; a larger prefill batch on
     # any dp rank runs the step eagerly. Bounds the padded grids and scratch.
     SGLANG_KDA_PREFILL_GRAPH_MAX_SEQS = EnvInt(128)
@@ -2759,6 +2763,7 @@ class Envs:
     # Kimi-K3.1 TP8 prefill GEMMs on hipBLASLt instead of AITER's tuned table, for the shapes and rows where it is no
     # slower (unquant_hip._K31_PREFILL_ROWS).
     SGLANG_ROCM_K31_PREFILL_HIPBLASLT = EnvBool(False)
+    SGLANG_ENABLE_K31_GRAPH_O_PROJ = EnvBool(False)
     # Split-K 17..128-row GEMMs (tiled copy or row-major) for the weight shapes the
     # ROCm Muse Spark model registers (O projection, MoE pooler / unpooler, DFlash draft MLP).
     SGLANG_ROCM_MUSE_DENSE_TILED = EnvBool(True)

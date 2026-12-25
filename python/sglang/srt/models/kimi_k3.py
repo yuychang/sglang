@@ -3680,6 +3680,13 @@ class KimiK3DecoderLayer(nn.Module):
         result = attend_completing_rows(self, **inputs) if _is_gfx95 else None
         if result is None:
             result = self.self_attn(**inputs)
+            if (
+                _is_gfx95
+                and self._is_moe_layer
+                and hidden_states.shape[0] >= 12288
+                and envs.SGLANG_ENABLE_K31_EARLY_SHARED.get()
+            ):
+                self.mlp._hip.join_early_shared()
         if isinstance(result, tuple):
             result = result[0]
 
