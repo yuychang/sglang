@@ -1196,6 +1196,21 @@ class UnquantizedLinearMethod(LinearMethodBase):
             # AITER GEMMs only take GPU tensors; CPU inputs use F.linear below.
             and x.is_cuda
         ):
+            if (
+                _is_gfx95
+                and x.ndim == 2
+                and x.shape[0] > 1536
+                and x.dtype == torch.bfloat16
+                and envs.SGLANG_ENABLE_K31_PREFILL_TILES.get()
+            ):
+                if 12288 < len(x) <= 16384 and layer.weight.shape in ((7168, 1536), (2304, 1536)):
+                    return torch.cat([self.apply(layer, part, bias) for part in x.split(12288)])
+                if len(x) <= 2048 and layer.weight.shape in ((2112, 7168), (4096, 1536), (128, 7168)):
+                    from sglang.srt.distributed.prefill_tiles import attention_start, project_shard
+
+                    start = attention_start.get()
+                    if start is not None and start < 12288:
+                        return project_shard(lambda part: self.apply(layer, part, bias), x, start)
             # Per-layer opt-out of AITER GEMM dispatch.
             if getattr(layer, "skip_aiter_gemm", False):
                 return F.linear(x, layer.weight, bias)

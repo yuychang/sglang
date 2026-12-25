@@ -200,5 +200,15 @@ def a16w16_tgemm(x: torch.Tensor, weight: torch.Tensor) -> Optional[torch.Tensor
 def a16w16_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """``F.linear(x, weight)`` for a bf16 weight outside any linear method, e.g. the DCP
     q-replicate q_b (a16w16_tgemm is ~2x F.linear there on MI350X at M=8)."""
+    if (
+        1536 < x.shape[0] <= 2048
+        and weight.shape == (18432, 1536)
+        and envs.SGLANG_ENABLE_K31_PREFILL_TILES.get()
+    ):
+        from sglang.srt.distributed.prefill_tiles import attention_start, project_shard
+
+        start = attention_start.get()
+        if start is not None and start < 12288:
+            return project_shard(lambda part: a16w16_linear(part, weight), x, start)
     out = a16w16_tgemm(x, weight)
     return torch.nn.functional.linear(x, weight) if out is None else out

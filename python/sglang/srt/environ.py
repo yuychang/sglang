@@ -2763,6 +2763,7 @@ class Envs:
     # Kimi-K3.1 TP8 prefill GEMMs on hipBLASLt instead of AITER's tuned table, for the shapes and rows where it is no
     # slower (unquant_hip._K31_PREFILL_ROWS).
     SGLANG_ROCM_K31_PREFILL_HIPBLASLT = EnvBool(False)
+    SGLANG_ENABLE_K31_PREFILL_TILES = EnvBool(False)
     SGLANG_ENABLE_K31_GRAPH_O_PROJ = EnvBool(False)
     # Split-K 17..128-row GEMMs (tiled copy or row-major) for the weight shapes the
     # ROCm Muse Spark model registers (O projection, MoE pooler / unpooler, DFlash draft MLP).

@@ -2858,6 +2858,19 @@ class KimiK3DeltaAttention(nn.Module):
                     return qkv, beta, forget_gate, g_proj_states
 
                 qkv, g_proj_states = _qkvg_forward(self, hidden_states)
+                if (
+                    _is_gfx95
+                    and 12288 < hidden_states.shape[0] <= 16384
+                    and not defer_f_b
+                    and envs.SGLANG_ENABLE_K31_PREFILL_TILES.get()
+                ):
+                    narrow = [torch.nn.functional.linear(block, w) for block in hidden_states.split(12288)]
+                    beta = torch.cat([part[:, n_fa : n_fa + n_b] for part in narrow])
+                    forget_gate = torch.cat([
+                        torch.nn.functional.linear(part[:, :n_fa], self._bfa_f_b_w)
+                        for part in narrow
+                    ])
+                    return qkv, beta, forget_gate, g_proj_states
                 bfa = gemm(hidden_states, w)
                 forget_gate = (
                     bfa[..., :n_fa]

@@ -412,7 +412,17 @@ class KimiK3MoEHip:
             prefix = torch.cat(
                 [prefix, prefix.new_zeros(rows - prefix.shape[0], hidden_size)]
             )
-        out, _ = moe.routed_expert_up_proj(moe._latent_norm(latent))
+        normalized = moe._latent_norm(latent)
+        if (
+            12288 < num_tokens <= 16384
+            and moe.tp_size == 8
+            and envs.SGLANG_ENABLE_K31_PREFILL_TILES.get()
+        ):
+            from sglang.srt.distributed.prefill_tiles import project_shard
+
+            out = project_shard(lambda block: moe.routed_expert_up_proj(block)[0], normalized, start)
+        else:
+            out, _ = moe.routed_expert_up_proj(normalized)
         stream_rows = _add3(out, shared, prefix)
         if self.row_stream:
             # the next read takes this rank's rows (attn_bank._bank_rows)
@@ -564,7 +574,14 @@ class KimiK3MoEHip:
             gate_weight = moe.shared_experts.gate_up_proj.weight
             down_weight = moe.shared_experts.down_proj.weight
             gate_up = _k3_bf16_gemm(normed_all, gate_weight, out_dtype=torch.float32)
-            shared_rows = _k3_bf16_gemm(moe.shared_experts.act_fn(gate_up), down_weight)
+            activation = moe.shared_experts.act_fn(gate_up)
+            if 12288 < num_tokens <= 16384 and envs.SGLANG_ENABLE_K31_PREFILL_TILES.get():
+                shared_rows = torch.cat([
+                    _k3_bf16_gemm(part, down_weight) for part in activation.split(12288)
+                ])
+            else:
+                shared_rows = _k3_bf16_gemm(activation, down_weight)
+            del activation
         else:
             gate_weight, down_weight = early
             gate_up = torch.mm(normed, gate_weight.t(), out_dtype=torch.float32)
@@ -906,9 +923,17 @@ def attend_on_rows(layer, hidden_states: torch.Tensor, forward_batch):
             num_tokens, parallel.attn_tp_size, parallel.attn_tp_rank
         )
         rows = hidden_states[start : start + valid]
-    return hidden_states, _complete_rows(
-        layer, attend(rows, num_tokens, forward_batch), num_tokens
-    )
+    if 12288 < num_tokens <= 16384 and envs.SGLANG_ENABLE_K31_PREFILL_TILES.get():
+        from sglang.srt.distributed.prefill_tiles import attention_start
+
+        token = attention_start.set(get_parallel().attn_tp_rank * cdiv(num_tokens, 8))
+        try:
+            result = attend(rows, num_tokens, forward_batch)
+        finally:
+            attention_start.reset(token)
+    else:
+        result = attend(rows, num_tokens, forward_batch)
+    return hidden_states, _complete_rows(layer, result, num_tokens)
 
 
 def attend_completing_rows(layer, hidden_states: torch.Tensor, **kwargs):

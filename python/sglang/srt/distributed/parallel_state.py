@@ -816,6 +816,16 @@ class GroupCoordinator:
         if self.world_size == 1:
             return input_
 
+        if (
+            input_.ndim == 2
+            and 12288 < input_.shape[0] <= 16384
+            and input_.shape[1] == 7168
+            and input_.dtype == torch.bfloat16
+            and self.world_size == 8
+            and envs.SGLANG_ENABLE_K31_PREFILL_TILES.get()
+        ):
+            return torch.cat([self.all_reduce(tile) for tile in input_.split(12288)])
+
         if input_.is_cpu:
             if is_shm_available(input_.dtype, self.world_size, self.local_size):
                 torch.ops.sgl_kernel.shm_allreduce(input_, REDUCE_OP_SUM)
@@ -1263,6 +1273,18 @@ class GroupCoordinator:
         return output
 
     def reduce_scatter_tensor(self, output: torch.Tensor, input: torch.Tensor):
+        if (
+            input.ndim == 2
+            and 12288 < input.shape[0] <= 16384
+            and input.shape[1] in (3584, 7168)
+            and input.dtype == torch.bfloat16
+            and self.world_size == 8
+            and envs.SGLANG_ENABLE_K31_PREFILL_TILES.get()
+            and not envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+        ):
+            from .prefill_tiles import reduce_scatter_tiles
+
+            return reduce_scatter_tiles(self, output, input)
         if envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get():
             assert input.numel() == output.numel() * self.world_size
             # Reduction order must be independent of the receiving rank.
