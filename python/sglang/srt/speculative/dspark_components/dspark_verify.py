@@ -31,6 +31,7 @@ from sglang.kernels.ops.speculative.dspark.sharded_accept_hip import (
     accept_sampling_sharded,
 )
 from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
+    simulated_bonus_partials_graph,
     simulated_bonus_sample_graph,
 )
 from sglang.srt.configs.model_execution import draft_model_scope
@@ -97,6 +98,11 @@ def draft_folds_static_commit(
         and draft.key == target.key
         and target.write is None
     )
+
+
+class IndexedBlockAccept(BlockAccept, frozen=True, kw_only=True):
+    last_indices: torch.Tensor
+    track_steps: Optional[torch.Tensor]
 
 
 class TargetVerifyResult(msgspec.Struct, frozen=True):
@@ -184,6 +190,8 @@ class TargetVerifyExecutor:
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
+        pack_accept=None,
+        track_interval: int = 0,
     ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
 
@@ -229,6 +237,8 @@ class TargetVerifyExecutor:
             target_logits=target_logits,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             simulated_bonus_seed=self._simulated_bonus_seed,
+            pack_accept=pack_accept,
+            track_interval=track_interval,
         )
 
     def begin_simulated_step(self) -> None:
@@ -1015,25 +1025,43 @@ def build_block_accept(
     simulated_bonus_seed: Optional[int] = None,
     out: Optional[BlockAccept] = None,
     block_accept_lens_out: Optional[torch.Tensor] = None,
+    pack_accept=None,
+    track_interval: int = 0,
 ) -> BlockAccept:
     """``out``: static buffers (the in-graph accept's) to copy the results into;
     ``block_accept_lens_out`` (with ``out``) gets accept_lens + cap_trim_lens.
     ``simulated_bonus_seed`` (with ``simulate_bonus_sampling_info``) seeds the bonus."""
     bs = correct_len.shape[0]
+    partials = None
     if simulated_num_correct_drafts is not None:
         # The accept runs as served; only its length is replaced.
         correct_len = simulated_num_correct_drafts.repeat(bs).to(correct_len.dtype)
         if simulate_bonus_sampling_info is not None:
             assert target_logits is not None and simulated_bonus_seed is not None
-            bonus = sample_simulated_bonus(
-                target_logits=target_logits,
-                correct_len=correct_len,
-                greedy_bonus=bonus,
-                sampling_info=simulate_bonus_sampling_info,
-                bs=bs,
-                verify_num_draft_tokens=verify_num_draft_tokens,
-                seed=simulated_bonus_seed,
-            )
+            if (
+                pack_accept is not None
+                and not tp_sync.enabled(sync_site)
+                and not simulate_bonus_sampling_info.facts.truncates
+                and 32 * 4096 < target_logits.shape[1] <= 64 * 4096
+            ):
+                partials = simulated_bonus_partials_graph(
+                    target_logits=target_logits,
+                    correct_len=correct_len,
+                    temperatures=simulate_bonus_sampling_info.temperatures.reshape(-1).contiguous(),
+                    seed=torch.full((1,), simulated_bonus_seed, dtype=torch.int32, device=target_logits.device),
+                    bs=bs,
+                    rows_per_request=verify_num_draft_tokens,
+                )
+            else:
+                bonus = sample_simulated_bonus(
+                    target_logits=target_logits,
+                    correct_len=correct_len,
+                    greedy_bonus=bonus,
+                    sampling_info=simulate_bonus_sampling_info,
+                    bs=bs,
+                    verify_num_draft_tokens=verify_num_draft_tokens,
+                    seed=simulated_bonus_seed,
+                )
         elif target_logits is not None:
             # The accept's bonus is the real-length row's; take the simulated row's argmax.
             bonus = (
@@ -1047,6 +1075,28 @@ def build_block_accept(
     tp_sync.sync(sync_site, correct_len)
     tp_sync.sync(sync_site, bonus)
     tp_sync.sync(sync_site, cap_trim_lens)
+
+    if pack_accept is not None:
+        assert out is None and gamma == 5 and verify_num_draft_tokens == 6
+        bonus, lengths, trims, new_lens, tokens, last, track = pack_accept(
+            correct=correct_len.contiguous(),
+            trim=cap_trim_lens.contiguous(),
+            prefix=prefix_lens.contiguous(),
+            draft=draft_tokens,
+            bonus=bonus.contiguous(),
+            partials=partials,
+            interval=track_interval,
+        )
+        return IndexedBlockAccept(
+            num_correct_drafts=correct_len,
+            bonus_tokens=bonus,
+            cap_trim_lens=trims,
+            accept_lens=lengths,
+            new_seq_lens=new_lens,
+            tokens=tokens,
+            last_indices=last,
+            track_steps=track,
+        )
 
     finalized = FinalizeAcceptLens.execute(
         correct_len=correct_len,

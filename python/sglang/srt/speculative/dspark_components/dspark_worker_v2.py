@@ -88,6 +88,7 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     CommitInjectCtx,
     DsparkVerifyEpilogue,
+    IndexedBlockAccept,
     TargetVerifyExecutor,
     draft_folds_static_commit,
     target_model_type,
@@ -599,6 +600,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
 
         self._need_mamba_verify_commit = False
+        self._pack_accept = None
 
         self._observers = DsparkStepObservers(
             planner=self._verify_planner,
@@ -789,6 +791,16 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.model_runner.attn_backend,
             "update_mamba_state_after_mtp_verify",
         )
+        if (
+            envs.SGLANG_OPT_DSPARK_PACK_ACCEPT.get()
+            and is_hip()
+            and self._need_mamba_verify_commit
+            and self.verify_num_draft_tokens == 6
+            and self.gamma == 5
+        ):
+            from sgl_amd_mono.kimi_k31.gfx950.accept import PackAccept
+
+            self._pack_accept = PackAccept(self.device)
 
     def init_cuda_graphs(self):
         if not self._hosts_draft:
@@ -1304,7 +1316,21 @@ class DSparkWorkerV2(BaseSpecWorker):
         if folded_accept:
             # Graph accepts need no logits-editing stage, so commit never cuts them.
             assert not facts.edits_logits
-        accept = self._verify_executor.accept_and_finalize(
+        pack_options = {}
+        if (
+            self._pack_accept is not None
+            and 8 <= bs <= 18
+            and not run_compact
+            and not folded_accept
+            and self._verify_planner.mode_value == "static"
+            and not facts.edits_logits
+            and draft_tokens.shape == (bs, 5)
+            and draft_tokens.stride(1) == 1
+        ):
+            pack_options["pack_accept"] = self._pack_accept
+            if batch.mamba_track_indices is not None:
+                pack_options["track_interval"] = mamba_track_grid(batch.tree_cache.page_size)
+        before_commit = self._verify_executor.accept_and_finalize(
             folded_accept=folded_accept,
             bs=bs,
             verify_ids_2d=verify_ids_2d,
@@ -1316,8 +1342,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             prefix_lens=prefix_lens,
             draft_tokens=draft_tokens,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+            **pack_options,
         )
-        accept = verify.commit(accept, logits_output=logits_output)
+        accept = verify.commit(before_commit, logits_output=logits_output)
         if batch.hisparse_coordinator is not None:
             batch.hisparse_coordinator.commit_spec_accept_lens(
                 batch, accept.accept_lens
@@ -1367,6 +1394,11 @@ class DSparkWorkerV2(BaseSpecWorker):
             seq_lens_pre_verify=prefix_lens,
             seq_lens_post_verify=accept.new_seq_lens,
             accept_lens=accept.accept_lens,
+            packed=(
+                accept
+                if accept is before_commit and isinstance(accept, IndexedBlockAccept)
+                else None
+            ),
         )
 
         folded_commit = folded_accept and (
@@ -1468,6 +1500,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         seq_lens_pre_verify: torch.Tensor,
         seq_lens_post_verify: torch.Tensor,
         accept_lens: torch.Tensor,
+        packed: Optional[IndexedBlockAccept] = None,
     ) -> None:
         """Commit the last accepted verify step's KDA/mamba state (chain
         layout: step index = accept_lens - 1) into the persistent caches."""
@@ -1505,7 +1538,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                 ):
                     mamba_track_indices = None
 
-        if accept_lens.is_cuda:
+        if packed is not None:
+            last_correct_step_indices = packed.last_indices
+            mamba_steps_to_track = packed.track_steps
+        elif accept_lens.is_cuda:
             from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
                 fused_commit_track_indices,
             )
