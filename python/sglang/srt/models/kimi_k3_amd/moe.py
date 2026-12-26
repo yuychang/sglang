@@ -482,6 +482,32 @@ class KimiK3MoEHip:
             assert side is not None
             torch.cuda.current_stream().wait_stream(side)
 
+    def _gather_shared_parts(self, group, source, side):
+        first, second = source.chunk(2)
+        left = source.new_empty(first.shape[0] * 8, source.shape[1])
+        right = torch.empty_like(left)
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            group.all_gather_into_tensor(left, first)
+            first_ready = side.record_event()
+            group.all_gather_into_tensor(right, second)
+            second_ready = side.record_event()
+        return left, right, first_ready, second_ready
+
+    def _shared_activation(self, parts, gate_weight):
+        from sglang.srt.models.kimi_k3 import _k3_bf16_gemm
+
+        left, right, first_ready, second_ready = parts
+        stream = torch.cuda.current_stream()
+        stream.wait_event(first_ready)
+        first = _k3_bf16_gemm(left, gate_weight, out_dtype=torch.float32)
+        first = self.moe.shared_experts.act_fn(first)
+        stream.wait_event(second_ready)
+        second = _k3_bf16_gemm(right, gate_weight, out_dtype=torch.float32)
+        second = self.moe.shared_experts.act_fn(second)
+        merged = torch.cat((first.view(8, -1, 768), second.view(8, -1, 768)), dim=1)
+        return merged.flatten(0, 1)
+
     def shard_front(self, normed: torch.Tensor, num_tokens: int) -> bool:
         """The row-sharded batch's front on this rank's padded rows of the
         normed FFN input: router top-k and latent from the merged front weight.
@@ -505,7 +531,19 @@ class KimiK3MoEHip:
         tp_group = get_parallel().tp_group
         side_stream = _eager_side_stream()
         # the TP-sharded shared experts read every row; gathered under the front GEMM
-        if self._early_shared is None:
+        parts = None
+        if (
+            num_tokens in (12288, 16384)
+            and side_stream is not None
+            and self._early_shared is None
+            and moe.tp_size == 8
+            and normed.shape == (num_tokens // 8, 7168)
+            and moe.shared_experts.down_proj.weight.shape == (7168, 768)
+            and envs.SGLANG_ENABLE_K31_SHARED_PIPELINE.get()
+        ):
+            normed_all = normed.contiguous()
+            parts = self._gather_shared_parts(tp_group, normed_all, side_stream)
+        elif self._early_shared is None:
             normed_all = normed.new_empty(moe.tp_size * normed.shape[0], normed.shape[1])
             _run_on_side_stream(
                 side_stream,
@@ -533,7 +571,7 @@ class KimiK3MoEHip:
         widths = (a.shape[1], a_scale.shape[1], topk_bytes.shape[1])
         packed = torch.cat([a, a_scale, topk_bytes], dim=-1)
         packed_all = packed.new_empty(moe.tp_size * packed.shape[0], packed.shape[1])
-        if side_stream is not None:
+        if side_stream is not None and parts is None:
             # joins the normed gather; the packed one stays in flight under the
             # shared experts, and forward_row_front joins it
             torch.cuda.current_stream().wait_stream(side_stream)
@@ -551,6 +589,7 @@ class KimiK3MoEHip:
             num_tokens,
             normed,
             normed_all,
+            parts,
         )
         return True
 
@@ -563,7 +602,7 @@ class KimiK3MoEHip:
         from sglang.srt.models.kimi_k3 import _k3_bf16_gemm
 
         moe = self.moe
-        packed, packed_all, widths, num_tokens, normed, normed_all = self.row_front_out
+        packed, packed_all, widths, num_tokens, normed, normed_all, parts = self.row_front_out
         self.row_front_out = None
         rows = normed.shape[0]
         tp_group = get_parallel().tp_group
@@ -573,8 +612,11 @@ class KimiK3MoEHip:
         if early is None:
             gate_weight = moe.shared_experts.gate_up_proj.weight
             down_weight = moe.shared_experts.down_proj.weight
-            gate_up = _k3_bf16_gemm(normed_all, gate_weight, out_dtype=torch.float32)
-            activation = moe.shared_experts.act_fn(gate_up)
+            if parts is None:
+                gate_up = _k3_bf16_gemm(normed_all, gate_weight, out_dtype=torch.float32)
+                activation = moe.shared_experts.act_fn(gate_up)
+            else:
+                activation = self._shared_activation(parts, gate_weight)
             if 12288 < num_tokens <= 16384 and envs.SGLANG_ENABLE_K31_PREFILL_TILES.get():
                 shared_rows = torch.cat([
                     _k3_bf16_gemm(part, down_weight) for part in activation.split(12288)

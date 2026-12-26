@@ -1206,6 +1206,7 @@ class Envs:
     # Kimi-K3 gfx950 prefill: the MoE front on row shards, shared experts TP-sharded
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_ROUTED_FRONT = EnvBool(False)
     SGLANG_ENABLE_K31_EARLY_SHARED = EnvBool(False)
+    SGLANG_ENABLE_K31_SHARED_PIPELINE = EnvBool(False)
     SGLANG_ENABLE_K31_PRIORITY_STREAM = EnvBool(False)
     SGLANG_OPT_K31_ROW_MIN_TOKENS = EnvInt(4096)
     # Kimi-K3 gfx950 prefill: leave the stream on each rank's rows after the row-sharded tail
