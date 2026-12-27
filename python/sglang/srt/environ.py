@@ -999,6 +999,7 @@ class Envs:
     # gfx950: override --hicache-ratio for Mamba states in ratio mode; a cached KV
     # prefix cannot be reused after its host state is evicted.
     SGLANG_HICACHE_MAMBA_HOST_RATIO = EnvFloat(None)
+    SGLANG_HICACHE_MAMBA_COST_WINDOW = EnvInt(0)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)
@@ -1208,6 +1209,7 @@ class Envs:
     SGLANG_ENABLE_K31_EARLY_SHARED = EnvBool(False)
     SGLANG_ENABLE_K31_SHARED_PIPELINE = EnvBool(False)
     SGLANG_ENABLE_K31_PRIORITY_STREAM = EnvBool(False)
+    SGLANG_ENABLE_K31_PREFILL_RESERVE = EnvBool(False)
     SGLANG_OPT_K31_ROW_MIN_TOKENS = EnvInt(4096)
     # Kimi-K3 gfx950 prefill: leave the stream on each rank's rows after the row-sharded tail
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_STREAM = EnvBool(False)

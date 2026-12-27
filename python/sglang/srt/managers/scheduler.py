@@ -263,6 +263,7 @@ from sglang.srt.managers.prefill_delayer import (
     PrefillDelayerSinglePassExecutor,
     RecentPrefillBatchSizeTracker,
 )
+from sglang.srt.managers.prefill_reserve import PrefillReserve
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
@@ -1599,6 +1600,24 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self._prefill_reserve = None
+        if (
+            envs.SGLANG_ENABLE_K31_PREFILL_RESERVE.get()
+            and self.prefill_decode_interval > 0
+            and self.prefill_decode_interval_min_bs <= self.max_running_requests
+        ):
+            if (
+                self.attn_dp_enabled
+                or get_parallel().pp_size != 1
+                or get_schedule().enable_prefill_delayer
+                or get_schedule().enable_mixed_chunk
+                or self.max_running_requests > PrefillReserve.max_width
+            ):
+                raise ValueError(
+                    "Unsupported parallelism, batching or width for prefill reserve"
+                )
+            self._prefill_reserve = PrefillReserve()
+            logger.info("Enabled prefill reserve: %s", self._prefill_reserve)
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1642,6 +1661,9 @@ class Scheduler(
             self.dynamic_chunk_sizer = sizer
 
     def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
+        if self._prefill_reserve is not None:
+            width = 0 if running_batch.is_prefill_only else running_batch.batch_size()
+            return self._prefill_reserve.defer(width)
         if self._prefill_decode_interval_remaining == 0:
             return False
 
@@ -1675,6 +1697,12 @@ class Scheduler(
 
     def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
         if batch is None:
+            return
+        if self._prefill_reserve is not None:
+            if batch.forward_mode.is_extend():
+                self._prefill_reserve.extend(batch.extend_num_tokens)
+            elif batch.forward_mode.is_decode() or batch.forward_mode.is_target_verify():
+                self._prefill_reserve.service(batch.batch_size())
             return
         prefill_delayer = getattr(self, "prefill_delayer", None)
         if prefill_delayer is not None and prefill_delayer.coalesce:

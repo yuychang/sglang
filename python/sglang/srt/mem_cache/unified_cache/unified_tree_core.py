@@ -509,6 +509,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self.mamba_path_cap_counts_host = False
         self.has_swa_host_pool = False
         self.enable_session_radix_cache = params.enable_session_radix_cache
+        self._mamba_cost_window = envs.SGLANG_HICACHE_MAMBA_COST_WINDOW.get()
         self.eviction_strategy = get_eviction_strategy(
             params.eviction_policy.lower(), params.eviction_policy_config
         )
@@ -2252,6 +2253,32 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             cache_actions=cache_actions,
         )
 
+    def _order_host_states(self, demand: int) -> None:
+        component = ComponentType.MAMBA
+        host = self.host_lru_lists[component]
+        oldest = node = host.get_lru_no_host_lock()
+        candidates = []
+        for offset in range(self._mamba_cost_window + demand):
+            if node is None:
+                break
+            distance = len(node.key)
+            parent = node.parent
+            while parent is not self.root_node:
+                state = parent.component_data[component]
+                if state.value is not None or state.host_value is not None:
+                    break
+                distance += len(parent.key)
+                parent = parent.parent
+            cost = distance if len(node.children) == 1 else 4 * distance
+            candidates.append((cost, offset, node))
+            node = host.get_prev_no_host_lock(node)
+
+        for _, _, victim in heapq.nsmallest(demand, candidates):
+            if victim is not oldest:
+                host.remove_node(victim)
+                host.insert_after(oldest, victim)
+                oldest = victim
+
     def drive_host_eviction(
         self, component_type: ComponentType, num_tokens: int
     ) -> DriveHostEvictionResult:
@@ -2261,6 +2288,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         result = DriveHostEvictionResult()
         comp = self.components_by_type.get(component_type)
         if comp is not None:
+            if (
+                component_type == ComponentType.MAMBA
+                and self._mamba_cost_window > 0
+                and self.is_write_back
+                and not self.enable_session_radix_cache
+                and num_tokens > 0
+            ):
+                self._order_host_states(num_tokens)
             if (
                 not envs.SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM.get()
                 and self.is_write_back
