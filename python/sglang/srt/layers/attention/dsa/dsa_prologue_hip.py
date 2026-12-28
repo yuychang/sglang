@@ -146,9 +146,11 @@ def run_front(attn, hidden_states: torch.Tensor) -> torch.Tensor:
     indexer prologue and the output gate to the gated o_proj (consumed this forward)."""
     front = attn.dsa_front
     # qkv_a's own unquantized route (AITER tgemm / hipBLASLt), as the stock GEMMs take
-    out = attn.fused_qkv_a_proj_with_mqa.quant_method.apply(
-        SimpleNamespace(weight=front.weight), hidden_states
-    )
+    out = attn.__dict__.pop("_mono_joined", None)
+    if out is None:
+        out = attn.fused_qkv_a_proj_with_mqa.quant_method.apply(
+            SimpleNamespace(weight=front.weight), hidden_states
+        )
     qkv, key, head_gate, out_gate = out.split(front.split, dim=-1)
     attn.indexer.rocm_nope_prologue.front_key_gate = (key, head_gate)
     attn.front_output_gate = out_gate
