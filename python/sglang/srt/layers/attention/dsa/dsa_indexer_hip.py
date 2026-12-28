@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import logging
-from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
 
 import msgspec
 import torch
@@ -520,6 +520,35 @@ def _fp8_ds_mla_layer_buffer(
     return kv_buffer, inner_pool.kv_scale_ue8m0, *inner_pool.fp8_ds_mla_write_dcp()
 
 
+def fp4_index_front_targets(
+    *, indexer, forward_batch, layer_id: int, mla_rows: Fp8DsMlaRows
+) -> Optional[Dict[str, torch.Tensor]]:
+    """What ``fp4_index_front_prenorm`` would read and store for this layer, for a launch
+    that does it in its place; None when it would decline, its KV store included."""
+    from sglang.srt.layers.attention.dsa.dsa_indexer import _index_k_dcp
+    from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+
+    loc = forward_batch.out_cache_loc
+    if _index_k_dcp()[0] != 1 or not fuse_fp4_index_front(
+        indexer, forward_batch, num_rows=loc.shape[0], device=loc.device
+    ):
+        return None
+    pool = get_token_to_kv_pool()
+    store = _fp8_ds_mla_layer_buffer(pool, layer_id, mla_rows, loc)
+    # (buffer, scales as ue8m0, DCP world, DCP rank)
+    if store is None or store[1:] != (True, 1, 0):
+        return None
+    k_payload, k_scale = pool.get_index_k_fp4_buffers(layer_id)
+    return {
+        "k_nw": indexer.k_norm.weight,
+        "k_nb": indexer.k_norm.bias,
+        "loc": loc,
+        "k_payload": k_payload,
+        "k_scale": k_scale,
+        "kv": store[0],
+    }
+
+
 def fp4_index_front_prenorm(
     indexer,
     forward_batch,
@@ -966,19 +995,36 @@ def _fp4_topk_dcp1(
         padded_out[q_offset:].fill_(-1)
     out_slice = padded_out[:q_offset] if padded_out is not None else None
     strided_tables = block_tables[:q_offset:next_n]
-    topk_result = fp4_decode_scored_topk(
-        indexer,
-        forward_batch,
-        metadata,
-        q_slice,
-        w_slice,
-        buffers,
-        strided_tables,
-        query_starts,
-        row_ends,
-        width,
-        out=out_slice,
-    )
+    # A monokernel plugin's scorer and top-k, set on the indexer for one forward; it returns
+    # fp4_decode_topk's slots and serves only the batches that selector takes.
+    plugin_topk = indexer.__dict__.get("_mono_topk")
+    if (
+        plugin_topk is not None
+        and _fp4_topk_page_table_1(indexer, forward_batch, metadata, q_offset, width)
+        is not None
+    ):
+        topk_result = plugin_topk(
+            query=q_slice,
+            weights=w_slice,
+            buffers=buffers,
+            request_tables=strided_tables,
+            row_ends=row_ends,
+            out=out_slice,
+        )
+    else:
+        topk_result = fp4_decode_scored_topk(
+            indexer,
+            forward_batch,
+            metadata,
+            q_slice,
+            w_slice,
+            buffers,
+            strided_tables,
+            query_starts,
+            row_ends,
+            width,
+            out=out_slice,
+        )
     if topk_result is None:
         request_tables = _fp4_request_tables(
             forward_batch,

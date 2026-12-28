@@ -553,6 +553,55 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             )
             dcp_spy.assert_called_once()
 
+    def test_plugin_topk_serves_only_the_batches_the_selector_takes(self):
+        """A monokernel plugin's top-k returns page_table_1 slots, so it runs exactly
+        where fp4_decode_topk's gate passes; elsewhere (unfused top-k, a narrow table)
+        the attention expects something else and SGLang's own path must run."""
+        from sglang.kernels.ops.attention.dsa import fp4_index_hip
+        from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+
+        query = fp4_index_hip.Fp4IndexQuery(
+            payload=torch.zeros(10, 32, 64, dtype=torch.uint8),
+            scale=torch.zeros(10, 1, 4, 16, 4, dtype=torch.uint8),
+        )
+        calls = []
+
+        def plugin_topk(*, query, weights, buffers, request_tables, row_ends, out):
+            calls.append((query.shape[0], tuple(weights.shape), request_tables.shape))
+            return out.fill_(7)
+
+        indexer = SimpleNamespace(index_topk=4, _mono_topk=plugin_topk)
+        for page_table_1, expected in ((torch.zeros(8, 256), 7), (None, 11)):
+            with (
+                patch.object(
+                    dsa_indexer_hip, "_fp4_topk_page_table_1", return_value=page_table_1
+                ),
+                patch.object(
+                    dsa_indexer_hip,
+                    "fp4_decode_scored_topk",
+                    return_value=torch.full((8, 4), 11, dtype=torch.int32),
+                ),
+            ):
+                out = dsa_indexer_hip._fp4_topk_dcp1(
+                    indexer=indexer,
+                    forward_batch=None,
+                    layer_id=0,
+                    query=query,
+                    weights=torch.ones(10, 32, 1),
+                    metadata=None,
+                    q_offset=8,
+                    next_n=8,
+                    buffers=(None, None),
+                    block_tables=torch.zeros(8, 4, dtype=torch.int32),
+                    query_starts=None,
+                    row_ends=torch.full((8,), 200, dtype=torch.int32),
+                    width=256,
+                )
+            self.assertTrue(torch.all(out[:8] == expected))
+            self.assertTrue(torch.all(out[8:] == -1))
+        # one call: the request's table once, the padded rows left out
+        self.assertEqual(calls, [(8, (8, 32), torch.Size([1, 4]))])
+
     def test_fp4_topk_lanes_keyed_in_runtime_resources(self):
         """FP4 top-k workspaces live in get_resources().buffers keyed by (device, max_cols, scored)."""
         from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits, loader, topk

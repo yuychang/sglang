@@ -7,7 +7,10 @@ from typing import Optional, Tuple
 
 import torch
 
-from sglang.kernels.ops.attention.dsa.fp4_index_hip import indexer_q_fp4_head_gate
+from sglang.kernels.ops.attention.dsa.fp4_index_hip import (
+    Fp4IndexQuery,
+    indexer_q_fp4_head_gate,
+)
 from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
 from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
 from sglang.srt.layers.attention.dsa import (
@@ -139,6 +142,13 @@ class RocmNoPEPrologue:
         front_kv = self.front_kv
         if front_kv is not None:
             self.front_kv = None
+        packed = None if pre is None else pre.pop("packed", None)
+        if packed is not None:
+            # the plugin's front stored the index keys and mla_rows too, at
+            # mono_front_targets; it takes a key left in ``pre`` for an error
+            mla_rows.stored = True
+            payload, scale, weights = packed
+            return Fp4IndexQuery(payload, scale), weights
         if pre is not None:
             key, gate, query = pre["k"], pre["w"], pre["q"]
         elif front is not None:

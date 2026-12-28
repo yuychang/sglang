@@ -14,6 +14,8 @@ from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageGenericParam,
     ChatCompletionRequest,
 )
+from sglang.srt.entrypoints.openai.segment_id_cache import SegmentIdCache
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.entrypoints.openai.chat_encoding_adapters import ChatOutputHooks
@@ -103,6 +105,16 @@ def _validate_kimi_k3_message_tools(request: ChatCompletionRequest) -> str | Non
     return None
 
 
+def _cache_segment_ids(tokenizer: Any) -> None:
+    """Make the checkpoint's ``apply_chat_template`` reuse the ids of segments
+    it has encoded before; a tokenizer without these methods is left alone."""
+    # The tokenizer is checkpoint code, so its private methods may be absent.
+    encode_piece = getattr(tokenizer, "_encode_text_piece", None)
+    if encode_piece is None or not hasattr(tokenizer, "_encode_chat_segments"):
+        return
+    tokenizer._encode_chat_segments = SegmentIdCache(encode_piece=encode_piece).encode
+
+
 class KimiK3ChatEncodingAdapter:
     collects_openai_media = True
     # The encoder parses history tool-call arguments itself and keeps the
@@ -123,6 +135,8 @@ class KimiK3ChatEncodingAdapter:
         )
         self._hooks = chat_hooks
         self.wire = KimiK3ChatWire(tokenizer=tokenizer)
+        if envs.SGLANG_ENABLE_KIMI_K3_SEGMENT_ID_CACHE.get():
+            _cache_segment_ids(tokenizer)
 
     def validate_request(self, request: ChatCompletionRequest) -> Optional[str]:
         """Request rules of the K3 serving contract that the encoder cannot enforce."""

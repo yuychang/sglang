@@ -22,6 +22,7 @@ import unittest
 import unittest.mock
 import weakref
 from functools import lru_cache
+from types import SimpleNamespace
 
 import pytest
 from tokenizers import (
@@ -37,6 +38,7 @@ from tokenizers import (
 from transformers import PreTrainedTokenizerFast
 
 from sglang.srt.entrypoints.openai import parallel_prompt_encode as ppe
+from sglang.srt.entrypoints.openai.segment_id_cache import SegmentIdCache
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -454,6 +456,39 @@ class TestPromptSegments(_EncodeCase):
         self.assertLessEqual(encoder.cached_tokens, 40)
         self.assertEqual(encoder.cached_tokens, sum(map(len, encoder.cache.values())))
         self.assertNotIn("hello world " * 30, encoder.cache)
+
+
+class TestSegmentIdCache(unittest.TestCase):
+    """The ids of a cached conversation are those of an uncached pass."""
+
+    @staticmethod
+    def _encode_piece(text, allow_special_tokens):
+        return [len(text), int(allow_special_tokens), *map(ord, text)]
+
+    def _turns(self):
+        rng = random.Random(0)
+        texts = ["", "a", "ab", "<|end|>", "x" * 40, "y" * 90]
+        history = []
+        for _ in range(60):
+            history.append(
+                SimpleNamespace(
+                    text=rng.choice(texts), allow_special=rng.random() < 0.5
+                )
+            )
+            yield list(history)
+
+    def test_ids_equal_uncached_while_evicting(self):
+        # 90 + 2 ids fit alone but not beside every other text, so entries are evicted;
+        # the same text is also cached both with and without special tokens.
+        cache = SegmentIdCache(encode_piece=self._encode_piece, max_tokens=120)
+        for segments in self._turns():
+            expected = [
+                i for s in segments for i in self._encode_piece(s.text, s.allow_special)
+            ]
+            self.assertEqual(cache.encode(segments), expected)
+            held = sum(len(ids) for ids in cache._entries.values())
+            self.assertEqual(held, cache._num_tokens)
+            self.assertLessEqual(held, 120)
 
 
 if __name__ == "__main__":

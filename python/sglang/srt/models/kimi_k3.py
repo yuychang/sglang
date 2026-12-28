@@ -3249,6 +3249,11 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         self.front_output_gate = None
         return mono_output_gate_hip({"gate": gate}, alt)
 
+    def _drop_output_gate(self) -> None:
+        # o_proj's gate wrapper still joins a gate stream this forward forked
+        self._gate_hidden_states = None
+        self.front_output_gate = None
+
     def _compute_output_gate(self, hidden_states: torch.Tensor) -> torch.Tensor:
         alt = self._gate_pending_stream
         self._gate_pending_stream = None

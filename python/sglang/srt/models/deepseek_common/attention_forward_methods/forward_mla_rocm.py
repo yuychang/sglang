@@ -10,7 +10,7 @@ The BMM absorb steps stay module level to keep ROCm kernel selection localized.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 import torch
 
@@ -25,11 +25,12 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
-from sglang.srt.layers.attention.dsa import dsa_fused_front_hip
+from sglang.srt.layers.attention.dsa import dsa_fused_front_hip, dsa_indexer_hip
 from sglang.srt.layers.attention.dsa.dcp_a2a_comm_hip import (
     dcp_a2a_lse_reduce_or_fallback_hip,
     get_active_dcp_ll_comm,
 )
+from sglang.srt.layers.attention.dsa.pre_o_proj import PreOProj
 from sglang.srt.layers.dcp import (
     all_gather_kv_cache_for_mla_extend,
     all_gather_q_for_mla_decode,
@@ -75,6 +76,9 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 )
 from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla import (
     _select_local_dcp_heads_for_autotune,
+)
+from sglang.srt.models.deepseek_common.attention_forward_methods.forward_methods import (
+    AttnForwardMethod,
 )
 from sglang.srt.models.deepseek_common.utils import (
     FORWARD_ABSORB_CORE_ATTENTION_BACKENDS,
@@ -562,6 +566,42 @@ def _indexer_front_mla_rows(
     ):
         return None
     return Fp8DsMlaRows(k_nope=k_nope, k_rope=latent_cache[..., attn.kv_lora_rank :])
+
+
+def mono_front_targets(
+    *, attn: DeepseekV2AttentionMLA, forward_batch: ForwardBatch, pre: dict
+) -> Optional[Dict[str, torch.Tensor]]:
+    """Where a monokernel's projection front may store what the indexer's FP4 front stores
+    next: the index keys and the KV rows. ``pre``: its outputs, as ``_mono_pre`` holds
+    them. A front that stored them hands its packed query to the indexer (``packed``).
+    None when SGLang's own launch would decline any of it."""
+    # The front runs before the layer's forward, which sets current_attention_backend.
+    if attn.dispatch_attn_forward_method(forward_batch) != AttnForwardMethod.MLA_ROCM:
+        return None
+    q = pre["q"].view(-1, attn.num_local_heads, attn.qk_head_dim)
+    replicated = attn.is_dcp_q_replicate_phase(forward_batch) and attn._dcp_q_replicated()
+    mla_rows = _indexer_front_mla_rows(
+        attn,
+        forward_batch,
+        pre["k_nope"],
+        pre["latent"],
+        attn._pack_q8_for_asm(replicated, q),
+    )
+    prologue = attn.indexer.rocm_nope_prologue
+    if (
+        mla_rows is None
+        or prologue is None
+        or not prologue.applies(
+            q, forward_batch, in_graph_split_op=False, weights_proj_lora=False
+        )
+    ):
+        return None
+    return dsa_indexer_hip.fp4_index_front_targets(
+        indexer=attn.indexer,
+        forward_batch=forward_batch,
+        layer_id=attn.layer_id,
+        mla_rows=mla_rows,
+    )
 
 
 def _dcp_fused_kv_write_matches_pool() -> bool:
@@ -1411,6 +1451,15 @@ class DeepseekMLARocmForwardMixin:
                 **(dict(topk_indices=topk_indices) if topk_indices is not None else {}),
             )
 
+        if isinstance(attn_output, PreOProj):
+            # o_proj may be wrapped (row padding, routed output buffers): it gets the
+            # tensor V absorb would hand it, and the gate is dropped on the side
+            self._drop_output_gate()
+            output, _ = self.o_proj(attn_output.core)
+            if self.next_skip_topk is None:
+                return output
+            return output, topk_indices if self.next_skip_topk else None
+
         # correct attn_output with respect to lse from other ranks
         if self.is_dcp_mla_decode_phase(forward_batch):
             attn_output = attn_output.view(
@@ -1581,6 +1630,10 @@ class DeepseekMLARocmForwardMixin:
         self: DeepseekV2AttentionMLA,
     ) -> Optional[torch.Tensor]:
         return None
+
+    def _drop_output_gate(self: DeepseekV2AttentionMLA) -> None:
+        """A plugin's attention applied the output gate: a gated attention forgets the one
+        this forward has pending."""
 
     def _get_dcp_q_b_wq_b_weight(
         self: DeepseekV2AttentionMLA,
